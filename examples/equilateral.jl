@@ -226,7 +226,7 @@ function plot_fitted(datasets; markersize = 4.0, kwargs...)
         Label(fig[2+j,1], metadata.penalty_name, font = :bold, fontsize = LABEL_FONTSIZE, rotation = pi/2, tellheight = false)
       end
 
-      yhat = SpatialRegression.predict(X, S, model, mesh; kind = :mean)
+      yhat = SpatialRegression.predict(model, X, S; kind = :mean)
       ymin, ymax = cr[]
       cr[] = (min(minimum(yhat), ymin), max(maximum(yhat), ymax))
       ax = Axis(fig[2+j,1+k]; aspect = 1)
@@ -417,13 +417,12 @@ function table_summary()
     map(matching_models) do modelfile
       model, mesh, metadata = load_model(modelfile, "model", "mesh", "metadata")
       stats = statistics(mesh)
-      display(modelfile)
+
       indices  = each_solid_vertex(MESH) |> collect |> sort
       vertices = [[get_point(MESH, v)...] for v in indices]
-      id2vertex = Dict{Int,Int}(id => j for (j, id) in enumerate(indices))
 
-      yhat = SpatialRegression.predict(X, S, model, mesh; kind = :mean)
-      Bhat = hcat([SpatialRegression.coefficients(v, model, mesh) for v in vertices]...)
+      yhat = SpatialRegression.predict(model, X, S; kind = :mean)
+      Bhat = hcat([SpatialRegression.coefficients(model, v) for v in vertices]...)
       Φhat = first(model.vertex).dispersion
 
       @assert length(y) == length(yhat) "Observed: $(length(yhat)); Expected: $(length(y))"

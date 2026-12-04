@@ -23,129 +23,74 @@ end
 #
 # MOREAU REGULARIZATION
 #
-function update_cache_logf!(cache, v::VertexGLM{<:ALD}, triobs::Vector{TriangleObs})
-  global ξmin
+function update_cache_logf!(caches, v::VertexGLM{<:ALD}, triobs::Vector{TriangleObs})
+  cache = caches.logf
   j, β, η, μ = v.index, v.beta, v.eta, v.mu
   family, link = v.family, v.link
   φ = v.dispersion
   τ = family.τ
+  xi = caches.xi[] # objective is smoothed at the current level, matching the surrogate
   for (k, idxrange) in zip(v.triangles, v.part)
     T = triobs[k]
     triidx, y, X = T.triangle, T.y, T.X
     t = get_triangle_vertices(T, j)
     logf = view(cache[triidx], t, :)
-    mul!(view(η, idxrange), X, β) # η = Xβ
+    ηₜ = view(η, idxrange)
+    mul!(ηₜ, X, β)                    # η = Xβ
+    ηₜ .+= view(v.offset, idxrange)   # η = Xβ + XN βN
     @inbounds for (i, idx) in zip(eachindex(logf, y), idxrange)
       μ[idx] = meanfun(link, η[idx])
       # REPLACE PINBALL LOSS WITH MOREAU ENVELOPE
-      logfᵢ = log(τ * (1 - τ)) + log(φ) - moreau_pinball(y[i] - μ[idx], τ, ξmin[])*φ
+      logfᵢ = log(τ * (1 - τ)) + log(φ) - moreau_pinball(y[i] - μ[idx], τ, xi)*φ
       logf[i] = logfᵢ
     end
   end
 end
 #
-# SURROGATE
+# PER-PAIR KERNELS (smoothed ALD)
 #
-function eval_loss_surrogate(beta::Vector, v::VertexGLM{<:ALD}, triobs::Vector{TriangleObs}, caches, xi)
-  cache = caches.logf
-  logl = zero(Float64)
-  phi = v.dispersion
-  j, family, link = v.index, v.family, v.link
+# The generic surrogate evaluation and MM updates in VertexGLM.jl call these.
+#
+"""
+Majorizer of the Moreau-smoothed pinball loss at the anchor: with uₜ = prox(rₜ) evaluated at
+the anchor residual rₜ = y - μₜ, use pinball(uₜ) + (r - uₜ)²/(2ξ) ≥ envelope(r).
+"""
+function surrogate_logf(family::ALD, link, y, eta, mu_anchor, phi, xi)
   tau = family.τ
-  for (triidx, T) in eachtriobs(triobs, v)
-    t = get_triangle_vertices(T, j)
-    F = cache[triidx]
-    for i in eachobsindex(T)
-      x = view(T.X, i, :)
-      alpha = @get_triple T.A i
-      logf = @get_triple F i
-
-      # Evaluate log-likelihood term at β
-      mu = v.nvar > 1 ? dot(x, beta) : x[1]*beta[1]
-      r = T.y[i] - mu
-      mut = v.nvar > 1 ? dot(x, v.beta) : x[1]*v.beta[1]
-      rt = T.y[i] - mut
-      ut = prox_pinball(rt, tau, xi)
-      logfⱼ = -phi*(pinball(ut, tau) + 1//2*inv(xi)*abs2(r - ut))
-      logfⱼ += log(tau * (1 - tau)) + log(phi)
-
-      # Evaluate terms dependent on the anchor point βₙ
-      zweight = stable_convex_weight(t, alpha, logf)
-      tmp = zweight < eps() ? zero(zweight) : zweight * logfⱼ + zweight * (log(alpha[t]) + log(inv(zweight)))
-      logl += tmp
-    end
-  end
-  return -logl
-end
-#
-# UPDATES
-#
-function mm_update_coef!(penalty::AbstractPenalty, g::CoefficientSurrogate, v::VertexGLM{<:ALD}, triobs::Vector{TriangleObs}, workspace, caches)
-  global ξ
-  # Setup local variables to match notation
-  family = v.family
-  link = v.link
-  Γ = caches.gamma[v.index]
-  d = v.d
-  r = v.workres
-  η = v.eta
-  μ = v.mu
-  τ = v.family.τ
-  ∇L, ∇²L, Δ = workspace
-
-  fill!(∇L, 0); fill!(∇²L, 0)
-  itr = zip(eachtriobs(triobs, v), v.part)
-  phi = v.dispersion
-
-  # Update the coefficients using IRWLS
-  for ((triidx, T), idxrange) in itr
-    y, X, A, t = T.y, T.X, T.A, get_triangle_vertices(T, v.index)
-    F = caches.logf[triidx]
-    for (i, idx) in zip(eachobsindex(T), idxrange)
-      x = view(X, i, :)
-      alpha = @get_triple A i
-      logf = @get_triple F i
-      zweight = stable_convex_weight(t, alpha, logf)
-      # Evaluate prox of pinball function
-      u = prox_pinball(y[i] - μ[idx], τ, ξ[])
-      # Setup IRWLS structure
-      dμdη = meanderiv(link, η[idx]) # = 1.0
-      r[idx] = (y[i] - u - μ[idx]) / dμdη
-      d[idx] = zweight * dμdη / ξ[]
-      if iszero(zweight)
-        d[idx] = one(zweight)
-        r[idx] = zero(zweight)
-      end
-
-      # Evaluate gradient + Hessian
-      if v.nvar > 1
-        BLAS.axpy!(-d[idx]*r[idx] * dispfun(family, phi), x, ∇L)
-        BLAS.syr!('U', d[idx] * dispfun(family, phi), x, ∇²L)
-      else
-        ∇L[1] = ∇L[1] - d[idx]*r[idx] * dispfun(family, phi) * x[1]
-        ∇²L[1] = ∇²L[1] + d[idx] * dispfun(family, phi) * x[1]*x[1]
-      end
-    end
-  end
-  accumulate_penalty_derivs!(penalty, ∇L, ∇²L, v, Γ, g.opt.rho)
-  if v.nvar > 1
-    H = Symmetric(∇²L, :U)
-    ldiv!(Δ, cholesky!(H), ∇L)
-  else
-    Δ[1] = ∇L[1] / ∇²L[1]
-  end
-  linesearch!(g, v.beta_new, v.beta, Δ, g.opt.backtrack)
-  return v
+  ut = prox_pinball(y - mu_anchor, tau, xi)
+  r = y - meanfun(link, eta)
+  logf = -phi*(pinball(ut, tau) + 1//2*inv(xi)*abs2(r - ut))
+  return logf + log(tau * (1 - tau)) + log(phi)
 end
 
+function irls_pair(family::ALD, link, y, eta, mu, zweight, xi)
+  # Evaluate prox of pinball function
+  u = prox_pinball(y - mu, family.τ, xi)
+  # Setup IRWLS structure
+  dμdη = meanderiv(link, eta) # = 1.0
+  r = (y - u - mu) / dμdη
+  d = zweight * dμdη / xi
+  return d, r
+end
+
+"""
+Contribution of vertex `v` to the dispersion update under the Moreau-smoothed objective.
+
+With coefficients fixed, the φ-dependent part of the surrogate is
+`∑ᵢⱼ zᵢⱼ [log φ - φ Mξ(yᵢ - μᵢⱼ)]`, where `Mξ` is the Moreau envelope of the pinball loss at
+the current smoothing level `caches.xi[]`. Its maximizer is `φ = ∑ zᵢⱼ / ∑ zᵢⱼ Mξ(rᵢⱼ)`;
+this returns the two sums for vertex `v`, which `update_dispersion!` reduces as `a / b`.
+"""
 function local_deviance(::ALD, v::VertexGLM, triobs::Vector{TriangleObs}, workspace, caches)
   # Setup local variables to match notation
   mu = v.mu
+  tau = v.family.τ
+  xi = caches.xi[]
 
   itr = zip(eachtriobs(triobs, v), v.part)
 
   # Fix β, update φ
-  n_j = rss = zero(eltype(v.beta))
+  n_j = loss = zero(eltype(v.beta))
   for ((triidx, T), idxrange) in itr
     y, A, t = T.y, T.A, get_triangle_vertices(T, v.index)
     F = caches.logf[triidx]
@@ -153,15 +98,16 @@ function local_deviance(::ALD, v::VertexGLM, triobs::Vector{TriangleObs}, worksp
       alpha = @get_triple A i
       logf = @get_triple F i
       zweight = stable_convex_weight(t, alpha, logf)
-      rss += zweight * deviance(v.family, y[i], mu[idx])
+      loss += zweight * moreau_pinball(y[i] - mu[idx], tau, xi)
       n_j += zweight
     end
   end
 
-  return n_j, rss
+  return n_j, loss
 end
 
 function fitqreg(::Type{VertexGLM}, yfull, Xfull, Sfull, tri;
+    XN = zeros(eltype(Xfull), size(Xfull, 1), 0),
     maxiter::Int = 100,
     backtrack::Int = 5,
     tol::Real = 1e-3,
@@ -179,7 +125,7 @@ function fitqreg(::Type{VertexGLM}, yfull, Xfull, Sfull, tri;
   tau = quantile
   family, link = ALD(tau), IdentityLink() # need to propagate tau!
   VT = infer_vertex_type(VertexGLM, family, link)
-  model = create_model(VT, yfull, Xfull, Sfull, tri; nchunks, family, link, kwargs...)
+  model = create_model(VT, yfull, Xfull, Sfull, tri; XN, nchunks, family, link, kwargs...)
   initialize!(model)
 
   opt = (;
@@ -189,45 +135,72 @@ function fitqreg(::Type{VertexGLM}, yfull, Xfull, Sfull, tri;
   _fitqreg_loop_(model, maxiter, tol, opt, true)
 end
 
+"""
+Smoothing level after `iter` completed iterations: geometric decay from `smooth_max`
+to `smooth_min` over `smooth_itr` iterations, then constant.
+"""
+function smoothing_schedule(iter, smooth_max, smooth_min, smooth_itr)
+  iter >= smooth_itr && return Float64(smooth_min)
+  return Float64(smooth_max * (smooth_min / smooth_max) ^ (iter / smooth_itr))
+end
+
 function _fitqreg_loop_(model::SpatialVertexModel{V}, maxiter, tol, opt, needs_transform) where V <: VertexGLM
   # unpacking + convenient definitions
-  global ξ, ξmin
   rho, verbose, nchunks = opt.rho, opt.verbose, opt.nchunks
   smooth_max, smooth_min, smooth_itr = opt.smooth_max, opt.smooth_min, opt.smooth_itr
+  xi = model.caches.xi # per-model smoothing level; objective and surrogate both use xi[]
   f = model
 
+  # The objective is the Moreau-smoothed likelihood at the current level xi[].
+  # Within an iteration xi[] is fixed, so each MM step must decrease that objective.
+  # Between iterations xi[] may decrease, which changes the objective itself; we then
+  # re-evaluate it to obtain a new baseline. Convergence is only declared at xi[] = smooth_min.
+  xi[] = smooth_max
   update_caches!(model; nchunks)
 
   # Main loop
   nlogl = f(rho; nchunks)
   nlogl_prev = zero(nlogl)
   iter = 0
-  ξ[] = smooth_max
-  ξmin[] = smooth_min
+  converged = false
 
-  while iter < maxiter && abs(nlogl - nlogl_prev) > (1 + abs(nlogl_prev)) * tol
+  while iter < maxiter && !converged
     iter += 1
 
     # Visit each vertex once to update local regression coefficients
     update_coefficients!(model, opt, nchunks)
-    
+
+    # Re-anchor, then update shared coefficients with every βⱼ fixed
+    if has_shared(model)
+      update_caches!(model; nchunks)
+      update_shared_coefficients!(model, opt, nchunks)
+    end
+
     # Visit each vertex once to update auxiliary parameters
     update_caches!(model; nchunks)
     update_dispersion!(model, opt, nchunks)
 
-    # Synchronize algorithm state and evaluate current model
-    ξ[] = iter > smooth_itr ? smooth_min : smooth_max * (smooth_min / smooth_max) ^ (iter / smooth_itr)
+    # Synchronize algorithm state and evaluate current model at the same xi[]
     update_caches!(model; nchunks)
-
-    # Check convergence
     nlogl_prev = nlogl
     nlogl = f(rho; nchunks)
-    verbose && @show iter, nlogl, nlogl_prev - nlogl
+    verbose && @show iter, xi[], nlogl, nlogl_prev - nlogl
     @assert is_approx_decrease(nlogl, nlogl_prev, sqrt(eps()))
+    converged = abs(nlogl - nlogl_prev) <= (1 + abs(nlogl_prev)) * tol
+
+    # Anneal: a new smoothing level defines a new objective, so re-baseline
+    xi_next = smoothing_schedule(iter, smooth_max, smooth_min, smooth_itr)
+    if xi_next != xi[]
+      xi[] = xi_next
+      update_caches!(model; nchunks)
+      nlogl = f(rho; nchunks)
+      converged = false
+    end
   end
 
-  # Report negative log-likelihood without penalty
-  nlogl = eval_loss(model.triobs, model.vertex, model.caches; nchunks)
+  # Report the exact (unsmoothed pinball) negative log-likelihood, without penalty.
+  # Must precede transform_parameters!, since model.state is not yet updated.
+  nlogl = eval_negloglik(model; nchunks)
 
   # Transform parameters as needed
   needs_transform && transform_parameters!(model)
@@ -242,6 +215,7 @@ end
 # CROSS VALIDATION
 #
 function cv(::Type{VertexGLM{AsymmetricLaplace}}, yfull, Xfull, Sfull, tri;
+    XN = zeros(eltype(Xfull), size(Xfull, 1), 0),
     train_prop::Real = 0.8,
     nfolds::Int = 5,
     grid_rho::AbstractVector=[1e-6, 1e-3, 1.0],
@@ -259,13 +233,12 @@ function cv(::Type{VertexGLM{AsymmetricLaplace}}, yfull, Xfull, Sfull, tri;
     # intercept = all(isequal(1), view(Xfull, :, 1)),
   ) where {P <: AbstractPenalty}
   # Setup QREG-specific information
-  global ξ, ξmin
   tau = quantile
   family, link = ALD(tau), IdentityLink() # propagate tau
 
-  # Extract vertex data so we can quickly build up TriangleObs sets
-  helper = create_triobs_helper(tri)
-  tri_vertex_coords = DelaunayTriangulation.get_points(tri)
+  # Build the mesh once; it is shared by every fold
+  mesh = VertexMesh(tri)
+  check_design(Xfull, XN)
 
   # Shuffle data, then split data into CV subset and test subset.
   n = length(yfull)
@@ -274,18 +247,7 @@ function cv(::Type{VertexGLM{AsymmetricLaplace}}, yfull, Xfull, Sfull, tri;
   idx_cv, idx_tes = getobs(idx_shuffle, aa), getobs(idx_shuffle, bb)
 
   # Buffers to help us materialize data.
-  # We do our best to minimize the memory footprint.
-  tmp_tra, tmp_val = kfolds(length(idx_cv), nfolds)
-  max_size_tra = maximum(length, tmp_tra)
-  max_size_val = maximum(length, tmp_val)
-  max_size_tes = length(idx_tes)
-  n_buf = max(max_size_tra, max_size_val, max_size_tes)
-  y_tmp = similar(yfull, n_buf)
-  y_buf = similar(yfull, n_buf)
-  X_buf = similar(Xfull, (n_buf, size(Xfull, 2)))
-  S_buf = similar(Sfull, (size(Sfull, 1), n_buf))
-  dst = (y_buf, X_buf, S_buf)
-  src = (yfull, Xfull, Sfull)
+  dst, src = cv_buffers(yfull, Xfull, XN, Sfull, idx_cv, idx_tes, nfolds)
 
   # Setup before any CV or model fitting takes place
   itr = grid_rho
@@ -315,13 +277,13 @@ function cv(::Type{VertexGLM{AsymmetricLaplace}}, yfull, Xfull, Sfull, tri;
     sub = (idx_tra, idx_val, idx_tes)
 
     # retrieve training data
-    y_tra, X_tra, S_tra = materialize_data!(dst, src, idx_tra)
+    y_tra, X_tra, XN_tra, S_tra = materialize_data!(dst, src, idx_tra)
 
     # Initialize model with training data
-    triobs = _create_triobs_set_with_helper_(helper, y_tra, X_tra, S_tra, tri, nchunks)
-    vertex = create_vertex_set(VT, tri, triobs, nvar; family, link, kwargs...)
+    triobs = create_triobs_set(y_tra, X_tra, S_tra, mesh; XN = XN_tra, nchunks)
+    vertex = create_vertex_set(VT, mesh, triobs, nvar; family, link, kwargs...)
     caches = build_caches(triobs, vertex, penalty, nvar, nchunks)
-    model = SpatialVertexModel(triobs, vertex, penalty, caches)
+    model = SpatialVertexModel(mesh, triobs, vertex, penalty, caches)
 
     # Cross validate on penalty strength, rho
     for (i, rho) in enumerate(itr)
@@ -339,8 +301,8 @@ function cv(::Type{VertexGLM{AsymmetricLaplace}}, yfull, Xfull, Sfull, tri;
 
       # score model on different subsets
       for (idx, arr1, arr2) in zip(sub, result1, result2)
-        y, X, S = materialize_data!(dst, src, idx)
-        predstats = @timed eval_negloglik(y, X, S, model, tri; nchunks)
+        y, X, XN_, S = materialize_data!(dst, src, idx)
+        predstats = @timed eval_negloglik(model, y, X, S; XN = XN_, nchunks)
         arr1[i,k] = predstats.value
         arr2[i,k] = predstats.time
       end

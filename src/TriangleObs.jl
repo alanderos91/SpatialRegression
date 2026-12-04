@@ -1,7 +1,9 @@
 """
-    TriangleObs(triangle, idx, y, X, S, A, V)
+    TriangleObs(triangle, idx, y, X, XN, S, A, V)
 
-Represents a collection of observations, `(y, X, S)`, that lie within a `triangle`.
+Represents a collection of observations, `(y, X, XN, S)`, that lie within a `triangle`.
+`X` holds spatial covariates (coefficients vary by vertex) and `XN` holds non-spatial
+covariates (coefficients `beta_N` shared by all vertices); `XN` may have zero columns.
 
 Users should create `TriangleObs` instances using `create_triangle_obs()` instead of
 invoking this type's constructors directly.
@@ -15,7 +17,8 @@ struct TriangleObs
   triangle::Tuple{Int,Int,Int} # vertex indices (j,k,l) in ascending order
   idx::Vector{Int}    # set of indices into original data (y, X)
   y::Vector{Float64}  # response local to triangle
-  X::Matrix{Float64}  # covariates local to triangle, stored in rows
+  X::Matrix{Float64}  # spatial covariates local to triangle, stored in rows
+  XN::Matrix{Float64} # non-spatial covariates local to triangle, stored in rows
   S::Matrix{Float64}  # Cartesian coordiantes, stored in columns
   A::Matrix{Float64}  # mixture weights as barycentric coordinates, stored in columns
   V::Matrix{Float64}  # vertices of triangle, stored in columns
@@ -25,6 +28,7 @@ struct TriangleObs
     idx::Vector{Int},
     y::Vector{Float64},
     X::Matrix{Float64},
+    XN::Matrix{Float64},
     S::Matrix{Float64},
     A::Matrix{Float64},
     V::Matrix{Float64}
@@ -33,69 +37,149 @@ struct TriangleObs
     @assert triangle[1] < triangle[2] < triangle[3] "Encountered violation of triangle invariant j < k < l"
     @assert length(y) == length(idx)
     @assert length(y) == size(X, 1)
+    @assert length(y) == size(XN, 1)
     @assert length(y) == size(S, 2)
     @assert length(y) == size(A, 2)
     @assert size(V) == (2, 3)
-    new(triangle, idx, y, X, S, A, V)
+    new(triangle, idx, y, X, XN, S, A, V)
   end
 end
 
 function Base.show(io::IO, tobs::TriangleObs)
   T = tobs.triangle
   n, p = size(tobs.X)
+  q = size(tobs.XN, 2)
   print(io, "Triangle $(T)\n")
   print(io, "  number of samples: $(n)\n")
-  print(io, "  number of features: $(p)\n")
+  print(io, "  number of spatial features: $(p)\n")
+  print(io, "  number of non-spatial features: $(q)\n")
 end
 
-struct TriangleObsHelper
-  idx::Vector{Int}
-  loc::Vector{NTuple{2,Float64}}
+"""
+    VertexMesh(tri::Triangulation)
+
+Wraps a `Triangulation` together with the mapping between triangulation vertex ids
+and *local* vertex labels `1:nvertices`. Local labels index `model.vertex`, and are
+assigned by sorting the solid vertex ids of `tri`.
+
+Build this once per triangulation; it is never mutated and may be shared across models.
+
+- `tri`: the underlying triangulation.
+- `ids[j]`: triangulation id of local vertex `j`.
+- `id2loc[id]`: local label of triangulation vertex `id`.
+- `loc[j]`: Cartesian coordinates of local vertex `j`.
+"""
+struct VertexMesh{TT <: Triangulation}
+  tri::TT
+  ids::Vector{Int}
   id2loc::Dict{Int,Int}
+  loc::Vector{NTuple{2,Float64}}
 end
 
-function create_triobs_helper(tri)
-  # Get points + mapping to solid vertices.
-  # The mapping is needed to ensure vertex label = index into some array
-  idx = each_solid_vertex(tri) |> collect |> sort
-  loc = Vector{NTuple{2,Float64}}(undef, length(idx))
+function VertexMesh(tri::Triangulation)
+  # Make sure `tri` has necessary ghost triangles
+  DelaunayTriangulation.add_ghost_triangles!(tri)
+  # Handle bookkeeping between our model's vertices and the triangulation
+  ids = each_solid_vertex(tri) |> collect |> sort
+  loc = Vector{NTuple{2,Float64}}(undef, length(ids))
   id2loc = Dict{Int,Int}()
-
-  # Matrix of vertices, stored along columns
-  for (j, id) in enumerate(idx)
+  for (j, id) in enumerate(ids)
     v = DelaunayTriangulation.get_point(tri, id)
     loc[j] = (v[1], v[2])
     id2loc[id] = j
   end
-  return TriangleObsHelper(idx, loc, id2loc)
+  return VertexMesh(tri, ids, id2loc, loc)
+end
+
+nvertices(mesh::VertexMesh) = length(mesh.ids)
+
+"""
+    locate(mesh::VertexMesh, s; snap::Bool = false)
+
+Return the local labels `(j, k, l)`, sorted so that `j < k < l`, of the triangle containing `s`.
+"""
+function locate(mesh::VertexMesh, s; kwargs...)
+  j, k, l = locate(mesh.tri, s; kwargs...)
+  return sort((mesh.id2loc[j], mesh.id2loc[k], mesh.id2loc[l]))
+end
+
+function locate(mesh::Triangulation, s;
+  max_attempts::Int = 20,
+  is_convex = false,
+  )
+  #
+  # First check that the point s lies within the region covered by the mesh.
+  if DelaunayTriangulation.dist(mesh, s) < 0
+    throw(ArgumentError("The point $(s) has a negative distance to `mesh`, indicating it lies outside its boundary."))
+  end
+  # Now we know `s` is within the boundary, so it makes sense to search for it.
+  T = find_triangle(mesh, s; concavity_protection = !is_convex)
+  attempts = 1
+  while DelaunayTriangulation.is_ghost_triangle(T)
+    attempts > max_attempts && error("Failed to find a solid triangle near s = $(s); got $(T).")
+    attempts += 1
+    # Try one orientation after dropping the negative index.
+    l, k, _ = DelaunayTriangulation.sort_triangle(T)
+    j = DelaunayTriangulation.get_adjacent(mesh, k, l)
+    # If the previous attempt fails, try switching orientation.
+    if DelaunayTriangulation.is_ghost_triangle((j, k, l))
+      j = DelaunayTriangulation.get_adjacent(mesh, l, k)
+    end
+    # If we failed again, try searching for the triangle again.
+    if DelaunayTriangulation.is_ghost_triangle((j, k, l))
+      T = find_triangle(mesh, s; concavity_protection = !is_convex)
+    else
+      T = (j, k, l)
+    end
+  end
+  return sort(T)
 end
 
 """
-    create_triobs_set(y, X, S, tri::Triangulation; nchunks::Int = Threads.nthreads())
+    create_triobs_set(y, X, S, mesh::VertexMesh; XN = zeros(n, 0), nchunks::Int = Threads.nthreads())
 
-Create a `Vector` of `TriangleObs` instances from the spatial data `(y, X, S)` over mesh `tri`.
+Create a `Vector` of `TriangleObs` instances from the spatial data `(y, X, XN, S)` over `mesh`.
 
-This effectively assigns each observation to a unique triangle within triangulation `tri`.
+This effectively assigns each observation to a unique triangle within the mesh.
 
 # Arguments
 
 - `y`: The dependent variable or response, given as an `n` by `1` vector-like object.
-- `X`: The independent variables or predictors, given as an `n` by `p` matrix-like object.
+- `X`: The spatial predictors (coefficients vary by vertex), given as an `n` by `p` matrix-like object.
 - `S`: The spatial (Cartesian) coordinates for each observation, given as an `2` by `n` matrix-like object.
-- `tri`: A `Triangulation` implementing a mesh for a spatial domain.
- 
+- `mesh`: A `VertexMesh` (or a `Triangulation`, which is wrapped) implementing a mesh for a spatial domain.
+
 # Optional
 
+- `XN`: The non-spatial predictors (coefficients shared across vertices), given as an `n` by `q`
+  matrix-like object. Defaults to `q = 0`.
 - `nchunks`: The number of parallel tasks to use in assigning each observation to a triangle.
   The default references the result of `Threads.nthreads()`.
 """
-function create_triobs_set(y, X, S, tri::Triangulation; nchunks::Int = Threads.nthreads())
-  helper = create_triobs_helper(tri)
-  triobs = _create_triobs_set_with_helper_(helper, y, X, S, tri, nchunks)
+function create_triobs_set(y, X, S, mesh::VertexMesh;
+  XN = zeros(eltype(X), size(X, 1), 0),
+  nchunks::Int = Threads.nthreads()
+  )
+  #
+  size(XN, 1) == size(X, 1) || throw(DimensionMismatch("XN has $(size(XN, 1)) rows but X has $(size(X, 1))."))
+  # Assign each observation to a triangle in parallel
+  nonempty_triangles, tri2idx = _assign_data_to_triangles(mesh, S, nchunks)
+
+  # Create TriangleObs for each 'active' triangle
+  triobs = Vector{TriangleObs}(undef, nonempty_triangles)
+  for (i, (triidx, idx)) in enumerate(tri2idx)
+    sort!(idx) # mitigate random access patterns as much as possible
+    VT = [mesh.loc[ijk][r] for r in 1:2, ijk in triidx]
+    ST = S[:, idx]
+    AT = barycentric(ST, VT)
+    triobs[i] = TriangleObs(triidx, idx, y[idx], X[idx, :], XN[idx, :], ST, AT, VT)
+  end
   return triobs
 end
 
-function _assign_data_to_triangles(tri, id2vertex, S, nchunks)
+create_triobs_set(y, X, S, tri::Triangulation; kwargs...) = create_triobs_set(y, X, S, VertexMesh(tri); kwargs...)
+
+function _assign_data_to_triangles(mesh::VertexMesh, S, nchunks)
   TriType = Tuple{Int,Int,Int}
   IdxType = Vector{Int}
   cases = ChannelLike(axes(S, 2))
@@ -104,14 +188,8 @@ function _assign_data_to_triangles(tri, id2vertex, S, nchunks)
   tmp = tmap(Dict{TriType,IdxType}, 1:nchunks; chunking = false) do _
     local tri2idx = Dict{TriType,IdxType}()
     for i in cases
-      # Check whether i-th case lies inside any triangle of the mesh
-      if iszero(i)
-        triidx = (0, 0, 0)
-      else
-        s = view(S, :, i)
-        j, k, l = find_triangle(tri, s, concavity_protection = true)
-        triidx = sort((id2vertex[j], id2vertex[k], id2vertex[l]))
-      end
+      # Find the triangle (local labels, sorted) containing the i-th case
+      triidx = locate(mesh, view(S, :, i))
 
       # Associate index i to triangle key (j,k,l)
       if !haskey(tri2idx, triidx)
@@ -128,25 +206,6 @@ function _assign_data_to_triangles(tri, id2vertex, S, nchunks)
   nonempty_triangles = length(keys(tri2idx))
 
   return nonempty_triangles, tri2idx
-end
-
-function _create_triobs_set_with_helper_(helper, y, X, S, tri, nchunks)
-  vertex = helper.loc
-  id2loc = helper.id2loc
-
-  # Assign each observation to a triangle in parallel
-  nonempty_triangles, tri2idx = _assign_data_to_triangles(tri, id2loc, S, nchunks)
-
-  # Create TriangleObs for each 'active' triangle
-  triobs = Vector{TriangleObs}(undef, nonempty_triangles)
-  for (i, (triidx, idx)) in enumerate(tri2idx)
-    sort!(idx) # mitigate random access patterns as much as possible
-    Vₜ = [vertex[ijk][i] for i in 1:2, ijk in triidx]
-    Sₜ = S[:, idx]
-    Aₜ = barycentric(Sₜ, Vₜ)
-    triobs[i] = TriangleObs(triidx, idx, y[idx], X[idx, :], Sₜ, Aₜ, Vₜ)
-  end
-  return triobs
 end
 
 """

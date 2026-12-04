@@ -326,8 +326,7 @@ function plot_meshes()
 end
 
 function is_inside_mesh(mesh::Triangulation, s)
-  triangle = find_triangle(mesh, s, concavity_protection = true)
- return all(>(0), triangle)
+  return DelaunayTriangulation.dist(mesh, s) >= 0
 end
 
 is_inside_mesh(mesh::Triangulation) = Base.Fix1(is_inside_mesh, mesh)

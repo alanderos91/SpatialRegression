@@ -12,8 +12,9 @@ struct VertexGLM{D <: UnivariateDistribution, L <: Link} <: AbstractVertexModel
   d::Vector{Float64}          # IRLS weights, determined by GLM + mixture coefficients
   beta::Vector{Float64}       # coefficients, β
   beta_new::Vector{Float64}   # proposed update
-  eta::Vector{Float64}        # linear predictor, η = xᵀβ
+  eta::Vector{Float64}        # linear predictor, η = xᵀβ + x_Nᵀβ_N
   mu::Vector{Float64}         # mean parameter vector, μ = g⁻¹(η)
+  offset::Vector{Float64}     # contribution of shared coefficients, x_Nᵀβ_N
   workres::Vector{Float64}    # working residuals, (y - μ) g'(μ)
   dispersion::Float64         # may be transformed while fitting
 end
@@ -48,12 +49,13 @@ function create_vertex(::Type{VertexGLM{D,L}}, index, part, triangles, neighbors
   beta_new = similar(beta)
   eta = zeros(nobs)
   mu = zeros(nobs)
+  offset = zeros(nobs)
   workres = zeros(nobs)
   dispersion = 1.0
   return VertexGLM(
     index, part, triangles, neighbors, weights,
     nobs, nvar, family, link, d, beta, beta_new,
-    eta, mu, workres, dispersion
+    eta, mu, offset, workres, dispersion
   )
 end
 #
@@ -67,7 +69,25 @@ function build_caches(triobs::Vector{TriangleObs}, vertex::Vector{V}, ::Abstract
     gamma = init_cache_gamma(vertex, nvar),
     # ∇L, ∇²L, Δ
     workspace = [(zeros(nvar), zeros(nvar, nvar), zeros(nvar)) for _ in 1:nchunks],
+    # Δ for shared coefficients β_N
+    workspace_N = zeros(size(first(triobs).XN, 2)),
+    # Moreau smoothing level ξ for the ALD family (ignored otherwise). Owned by this model,
+    # mutated in place while annealing; the concrete Ref type keeps `caches` type-stable.
+    xi = Ref{Float64}(1.0),
   )
+end
+
+"""
+Recompute `v.offset = XN βN` for every vertex. Call after `model.beta_N` changes.
+"""
+function update_offsets!(model::SpatialVertexModel{<:VertexGLM})
+  beta_N = model.beta_N
+  for v in eachvertex(model)
+    for (k, idxrange) in zip(v.triangles, v.part)
+      mul!(view(v.offset, idxrange), model.triobs[k].XN, beta_N)
+    end
+  end
+  return nothing
 end
 
 function update_caches!(model::SpatialVertexModel{<:VertexGLM}; nchunks::Int = Threads.nthreads())
@@ -75,7 +95,7 @@ function update_caches!(model::SpatialVertexModel{<:VertexGLM}; nchunks::Int = T
   @safe_blas begin
     tforeach(1:nchunks; chunking = false) do _
       for v in workitr
-        update_cache_logf!(model.caches.logf, v, model.triobs)
+        update_cache_logf!(model.caches, v, model.triobs)
         update_cache_gamma!(model.caches.gamma, v, model.vertex)
       end
     end
@@ -84,43 +104,93 @@ end
 
 function update_caches_serial!(model::SpatialVertexModel{<:VertexGLM})
   for v in eachvertex(model)
-    update_cache_logf!(model.caches.logf, v, model.triobs)
+    update_cache_logf!(model.caches, v, model.triobs)
     update_cache_gamma!(model.caches.gamma, v, model.vertex)
   end
 end
 #
 # SURROGATE
 #
-function eval_loss_surrogate(beta::Vector, v::VertexGLM, triobs::Vector{TriangleObs}, caches, xi)
+#
+# Per-pair kernels, dispatched on family. Each (i, j) pair is observation i
+# paired with component (vertex) j; `zweight` is z_ij at the anchor.
+#
+
+"""
+    irls_pair(family, link, y, eta, mu, zweight, xi) -> (d, r)
+
+IRLS weight `d` (including `zweight`) and working residual `r` for one pair, evaluated
+at the anchor `(eta, mu)`. The gradient of the surrogate w.r.t. η is `-d * r * dispfun(family, φ)`.
+`xi` is only used by the smoothed ALD kernel.
+"""
+function irls_pair(family, link, y, eta, mu, zweight, xi)
+  dμdη = meanderiv(link, eta)
+  r = (y - mu) / dμdη
+  d = zweight * stable_irls_weight(family, link, eta, mu, dμdη)
+  return d, r
+end
+
+"""
+    surrogate_logf(family, link, y, eta, mu_anchor, phi, xi)
+
+Log-density term used in the surrogate for one pair at linear predictor `eta`.
+`mu_anchor` is the mean at the anchor; only the smoothed ALD kernel uses it (and `xi`).
+"""
+function surrogate_logf(family, link, y, eta, mu_anchor, phi, xi)
+  mu = meanfun(link, eta)
+  return GLMUtilities.logpdf(y, mu, phi, eta, family, link)
+end
+
+# z * log f + z * (log α - log z), dropping pairs with negligible weight
+surrogate_term(zweight, alpha_t, logf) = zweight < eps() ? zero(zweight) : zweight * logf + zweight * (log(alpha_t) + log(inv(zweight)))
+
+_dot_(x, beta) = length(beta) > 1 ? dot(x, beta) : x[1]*beta[1]
+
+"""
+Evaluate `-∑ᵢ zᵢⱼ log f(yᵢ | ηᵢⱼ) + const` over observations incident to vertex `v`,
+where `etafun(T, i, idx)` returns ηᵢⱼ for row `i` of triangle `T` (vertex-local index `idx`).
+"""
+function _eval_loss_surrogate_(etafun::F, v::VertexGLM, triobs::Vector{TriangleObs}, caches, xi) where F
   cache = caches.logf
   logl = zero(Float64)
   phi = v.dispersion
   j, family, link = v.index, v.family, v.link
-  for (triidx, T) in eachtriobs(triobs, v)
+  for ((triidx, T), idxrange) in zip(eachtriobs(triobs, v), v.part)
     t = get_triangle_vertices(T, j)
-    F = cache[triidx]
-    for i in eachobsindex(T)
-      x = view(T.X, i, :)
+    Fₜ = cache[triidx]
+    for (i, idx) in zip(eachobsindex(T), idxrange)
       alpha = @get_triple T.A i
-      logf = @get_triple F i
+      logf = @get_triple Fₜ i
 
-      # Evaluate log-likelihood term at β
-      eta = v.nvar > 1 ? dot(x, beta) : x[1]*beta[1]
-      mu = meanfun(link, eta)
-      logfⱼ = GLMUtilities.logpdf(T.y[i], mu, phi, eta, family, link)
+      # Evaluate log-likelihood term at the candidate point
+      eta = etafun(T, i, idx)
+      logfⱼ = surrogate_logf(family, link, T.y[i], eta, v.mu[idx], phi, xi)
 
-      # Evaluate terms dependent on the anchor point βₙ
+      # Evaluate terms dependent on the anchor point
       zweight = stable_convex_weight(t, alpha, logf)
-      tmp = zweight < eps() ? zero(zweight) : zweight * logfⱼ + zweight * (log(alpha[t]) + log(inv(zweight)))
-      logl += tmp
+      logl += surrogate_term(zweight, alpha[t], logfⱼ)
     end
   end
   return -logl
 end
+
+# Surrogate in βⱼ, with β_N fixed (enters through v.offset)
+function eval_loss_surrogate(beta::Vector, v::VertexGLM, triobs::Vector{TriangleObs}, caches, xi)
+  _eval_loss_surrogate_(v, triobs, caches, xi) do T, i, idx
+    _dot_(view(T.X, i, :), beta) + v.offset[idx]
+  end
+end
+
+# Surrogate in β_N, with βⱼ fixed at the anchor
+function eval_loss_surrogate_shared(beta_N::Vector, v::VertexGLM, triobs::Vector{TriangleObs}, caches, xi)
+  _eval_loss_surrogate_(v, triobs, caches, xi) do T, i, idx
+    _dot_(view(T.X, i, :), v.beta) + dot(view(T.XN, i, :), beta_N)
+  end
+end
 #
 # UPDATES
 #
-function initialize_coefficients!(v::VertexGLM, triobs)
+function initialize_coefficients!(v::VertexGLM, triobs; use_offset::Bool = false)
   X = similar(v.beta, length(v.d), length(v.beta))
   y = similar(v.beta, length(v.d))
   for (k, idxrange) in zip(v.triangles, v.part)
@@ -128,13 +198,29 @@ function initialize_coefficients!(v::VertexGLM, triobs)
     X[idxrange, :] .= T.X
     y[idxrange] .= T.y
   end
-  if v.family isa ALD
-    fitted = glm(X, y, Normal(), v.link)
+  family = v.family isa ALD ? Normal() : v.family
+  if use_offset
+    fitted = glm(X, y, family, v.link; offset = v.offset)
   else
-    fitted = glm(X, y, v.family, v.link)
+    fitted = glm(X, y, family, v.link)
   end
   v.beta .= coef(fitted)
   return v
+end
+
+"""
+Initialize `beta_N` from a single global GLM of `y` on `[X XN]`, ignoring spatial structure.
+"""
+function initialize_shared_coefficients!(model::SpatialVertexModel{<:VertexGLM})
+  triobs = model.triobs
+  v = first(model.vertex)
+  y = reduce(vcat, (T.y for T in triobs))
+  M = reduce(vcat, (hcat(T.X, T.XN) for T in triobs))
+  family = v.family isa ALD ? Normal() : v.family
+  fitted = glm(M, y, family, v.link)
+  p = size(first(triobs).X, 2)
+  model.beta_N .= coef(fitted)[p+1:end]
+  return model
 end
 
 function mm_update_coef!(penalty::AbstractPenalty, g::CoefficientSurrogate, v::VertexGLM, triobs::Vector{TriangleObs}, workspace, caches)
@@ -152,6 +238,7 @@ function mm_update_coef!(penalty::AbstractPenalty, g::CoefficientSurrogate, v::V
   fill!(∇L, 0); fill!(∇²L, 0)
   itr = zip(eachtriobs(triobs, v), v.part)
   phi = v.dispersion
+  xi = caches.xi[]
 
   # Update the coefficients using IRWLS
   for ((triidx, T), idxrange) in itr
@@ -162,9 +249,7 @@ function mm_update_coef!(penalty::AbstractPenalty, g::CoefficientSurrogate, v::V
       alpha = @get_triple A i
       logf = @get_triple F i
       zweight = stable_convex_weight(t, alpha, logf)
-      dμdη = meanderiv(v.link, η[idx]) 
-      r[idx] = (y[i] - μ[idx]) / dμdη
-      d[idx] = zweight * stable_irls_weight(family, link, η[idx], μ[idx], dμdη)
+      d[idx], r[idx] = irls_pair(family, link, y[i], η[idx], μ[idx], zweight, xi)
       if iszero(zweight)
           d[idx] = one(zweight)
           r[idx] = zero(zweight)
@@ -189,6 +274,32 @@ function mm_update_coef!(penalty::AbstractPenalty, g::CoefficientSurrogate, v::V
   end
   linesearch!(g, v.beta_new, v.beta, Δ, g.opt.backtrack)
   return v
+end
+
+"""
+Add vertex `v`'s contribution to the gradient `∇` and (upper triangle of) Fisher information `H`
+of the shared-coefficient surrogate, evaluated at the anchor stored in `v.eta`, `v.mu`, and `caches`.
+
+Unlike `mm_update_coef!`, pairs with zero weight contribute nothing (no `d = 1` substitution).
+"""
+function accumulate_shared_derivs!(∇, H, v::VertexGLM, triobs::Vector{TriangleObs}, caches, xi)
+  family, link = v.family, v.link
+  c = dispfun(family, v.dispersion)
+  for ((triidx, T), idxrange) in zip(eachtriobs(triobs, v), v.part)
+    t = get_triangle_vertices(T, v.index)
+    F = caches.logf[triidx]
+    for (i, idx) in zip(eachobsindex(T), idxrange)
+      alpha = @get_triple T.A i
+      logf = @get_triple F i
+      zweight = stable_convex_weight(t, alpha, logf)
+      iszero(zweight) && continue
+      d, r = irls_pair(family, link, T.y[i], v.eta[idx], v.mu[idx], zweight, xi)
+      XN = view(T.XN, i, :)
+      BLAS.axpy!(-d*r*c, XN, ∇)
+      BLAS.syr!('U', d*c, XN, H)
+    end
+  end
+  return nothing
 end
 
 function local_deviance(::UnivariateDistribution, v::VertexGLM, triobs::Vector{TriangleObs}, workspace, caches)
@@ -219,6 +330,7 @@ function local_deviance(::Normal, v::VertexGLM, triobs::Vector{TriangleObs}, wor
 end
 
 function fitmodel(::Type{VertexGLM}, yfull, Xfull, Sfull, tri;
+    XN = zeros(eltype(Xfull), size(Xfull, 1), 0),
     family::D = Normal(),
     link::L = IdentityLink(),
     maxiter::Int = 100,
@@ -232,7 +344,7 @@ function fitmodel(::Type{VertexGLM}, yfull, Xfull, Sfull, tri;
   ) where {D <: UnivariateDistribution, L <: Link}
   # Initialize
   VT = infer_vertex_type(VertexGLM, family, link)
-  model = create_model(VT, yfull, Xfull, Sfull, tri; nchunks, family, link, kwargs...)
+  model = create_model(VT, yfull, Xfull, Sfull, tri; XN, nchunks, family, link, kwargs...)
   initialize!(model)
 
   opt = (; rho, backtrack, verbose, nchunks)
@@ -258,6 +370,12 @@ function _fitmodel_loop_(model::SpatialVertexModel{V}, maxiter, tol, opt, needs_
 
     # Visit each vertex once to update local regression coefficients
     update_coefficients!(model, opt, nchunks)
+
+    # Re-anchor, then update shared coefficients with every βⱼ fixed
+    if has_shared(model)
+      update_caches!(model; nchunks)
+      update_shared_coefficients!(model, opt, nchunks)
+    end
 
     # Visit each vertex once to update auxiliary parameters
     update_phi && update_caches!(model; nchunks)
@@ -289,6 +407,7 @@ end
 # CROSS VALIDATION
 #
 function cv(::Type{VertexGLM}, yfull, Xfull, Sfull, tri;
+    XN = zeros(eltype(Xfull), size(Xfull, 1), 0),
     train_prop::Real = 0.8,
     nfolds::Int = 5,
     grid_rho::AbstractVector=[1e-6, 1e-3, 1.0],
@@ -303,9 +422,9 @@ function cv(::Type{VertexGLM}, yfull, Xfull, Sfull, tri;
     kwargs...
     # intercept = all(isequal(1), view(Xfull, :, 1)),
   ) where {D <: UnivariateDistribution, L <: Link, P <: AbstractPenalty}
-  # Extract vertex data so we can quickly build up TriangleObs sets
-  helper = create_triobs_helper(tri)
-  tri_vertex_coords = DelaunayTriangulation.get_points(tri)
+  # Build the mesh once; it is shared by every fold
+  mesh = VertexMesh(tri)
+  check_design(Xfull, XN)
 
   # Shuffle data, then split data into CV subset and test subset.
   n = length(yfull)
@@ -314,18 +433,7 @@ function cv(::Type{VertexGLM}, yfull, Xfull, Sfull, tri;
   idx_cv, idx_tes = getobs(idx_shuffle, aa), getobs(idx_shuffle, bb)
 
   # Buffers to help us materialize data.
-  # We do our best to minimize the memory footprint.
-  tmp_tra, tmp_val = kfolds(length(idx_cv), nfolds)
-  max_size_tra = maximum(length, tmp_tra)
-  max_size_val = maximum(length, tmp_val)
-  max_size_tes = length(idx_tes)
-  n_buf = max(max_size_tra, max_size_val, max_size_tes)
-  y_tmp = similar(yfull, n_buf)
-  y_buf = similar(yfull, n_buf)
-  X_buf = similar(Xfull, (n_buf, size(Xfull, 2)))
-  S_buf = similar(Sfull, (size(Sfull, 1), n_buf))
-  dst = (y_buf, X_buf, S_buf)
-  src = (yfull, Xfull, Sfull)
+  dst, src = cv_buffers(yfull, Xfull, XN, Sfull, idx_cv, idx_tes, nfolds)
 
   # Setup before any CV or model fitting takes place
   itr = grid_rho
@@ -355,13 +463,13 @@ function cv(::Type{VertexGLM}, yfull, Xfull, Sfull, tri;
     sub = (idx_tra, idx_val, idx_tes)
 
     # retrieve training data
-    y_tra, X_tra, S_tra = materialize_data!(dst, src, idx_tra)
+    y_tra, X_tra, XN_tra, S_tra = materialize_data!(dst, src, idx_tra)
 
     # Initialize model with training data
-    triobs = _create_triobs_set_with_helper_(helper, y_tra, X_tra, S_tra, tri, nchunks)
-    vertex = create_vertex_set(VT, tri, triobs, nvar; family, link, kwargs...)
+    triobs = create_triobs_set(y_tra, X_tra, S_tra, mesh; XN = XN_tra, nchunks)
+    vertex = create_vertex_set(VT, mesh, triobs, nvar; family, link, kwargs...)
     caches = build_caches(triobs, vertex, penalty, nvar, nchunks)
-    model = SpatialVertexModel(triobs, vertex, penalty, caches)
+    model = SpatialVertexModel(mesh, triobs, vertex, penalty, caches)
     initialize!(model)
 
     # Cross validate on penalty strength, rho
@@ -378,8 +486,8 @@ function cv(::Type{VertexGLM}, yfull, Xfull, Sfull, tri;
 
       # score model on different subsets
       for (idx, arr1, arr2) in zip(sub, result1, result2)
-        y, X, S = materialize_data!(dst, src, idx)
-        predstats = @timed eval_negloglik(y, X, S, model, tri; nchunks)
+        y, X, XN_, S = materialize_data!(dst, src, idx)
+        predstats = @timed eval_negloglik(model, y, X, S; XN = XN_, nchunks)
         arr1[i,k] = predstats.value
         arr2[i,k] = predstats.time
       end
@@ -409,7 +517,26 @@ function cv(::Type{VertexGLM}, yfull, Xfull, Sfull, tri;
   return results
 end
 
-# Helper functions to materialize data from (y, X, S) tuples
+"""
+Allocate buffers large enough for any training, validation, or test subset, so data can be
+materialized without reallocating. Returns `(dst, src)` as `(y, X, XN, S)` tuples.
+"""
+function cv_buffers(yfull, Xfull, XN, Sfull, idx_cv, idx_tes, nfolds)
+  tmp_tra, tmp_val = kfolds(length(idx_cv), nfolds)
+  max_size_tra = maximum(length, tmp_tra)
+  max_size_val = maximum(length, tmp_val)
+  max_size_tes = length(idx_tes)
+  n_buf = max(max_size_tra, max_size_val, max_size_tes)
+  y_buf = similar(yfull, n_buf)
+  X_buf = similar(Xfull, (n_buf, size(Xfull, 2)))
+  XN_buf = similar(XN, (n_buf, size(XN, 2)))
+  S_buf = similar(Sfull, (size(Sfull, 1), n_buf))
+  dst = (y_buf, X_buf, XN_buf, S_buf)
+  src = (yfull, Xfull, XN, Sfull)
+  return dst, src
+end
+
+# Helper functions to materialize data from (y, X, XN, S) tuples
 function materialize_data!(dst, src, idx, obsdim)
   src_lazy = obsview(src, idx, obsdim)
   n = length(src_lazy)
@@ -420,10 +547,11 @@ function materialize_data!(dst, src, idx, obsdim)
 end
 
 function materialize_data!(dst, src, idx)
-  y_ = materialize_data!(dst[1], src[1], idx, ObsDim(1))
-  X_ = materialize_data!(dst[2], src[2], idx, ObsDim(1))
-  S_ = materialize_data!(dst[3], src[3], idx, ObsDim(2))
-  return y_, X_, S_
+  y_  = materialize_data!(dst[1], src[1], idx, ObsDim(1))
+  X_  = materialize_data!(dst[2], src[2], idx, ObsDim(1))
+  XN_ = materialize_data!(dst[3], src[3], idx, ObsDim(1))
+  S_  = materialize_data!(dst[4], src[4], idx, ObsDim(2))
+  return y_, X_, XN_, S_
 end
 
 # Always guarantee linear indexing to ensure BLAS/LAPACK work
@@ -436,36 +564,12 @@ _get_view_(dst::Matrix, n, ::ObsDim{2}) = view(dst, :, 1:n)
 #
 # COEFFICIENTS
 #
-function coefficients(s, m::SpatialVertexModel, mesh)
-  indices = each_solid_vertex(mesh) |> collect |> sort
-  id2vertex = Dict{Int,Int}(id => j for (j, id) in enumerate(indices))
-  points = get_points(mesh)
-
-  j = k = l = -1
-  attempts = 0
-  MAX_ATTEMPTS = 20
-  while any(<(1), (j, k, l)) && attempts < MAX_ATTEMPTS
-    attempts += 1
-    j, k, l = find_triangle(mesh, s) |> sort
-    # Try to detect the solid edges again; j may fail as < 0
-    if DelaunayTriangulation.is_ghost_triangle((j, k, l))
-      l, k, _ = DelaunayTriangulation.sort_triangle((j, k, l))
-      j = DelaunayTriangulation.get_adjacent(mesh, k, l)
-    end
-    # If the previous attempt failed, try switching orientation
-    if DelaunayTriangulation.is_ghost_triangle((j, k, l))
-      j = DelaunayTriangulation.get_adjacent(mesh, l, k)
-    end
-  end
-
-  if DelaunayTriangulation.is_ghost_triangle((j, k, l))
-    error("Failed to find triangle containing s = $(s); got ($j, $k, $l).")
-  end
-  j, k, l = sort((j, k, l))
-  p, q, r = points[j], points[k], points[l]
-  j, k, l = id2vertex[j], id2vertex[k], id2vertex[l]
+function coefficients(m::SpatialVertexModel, s)
+  mesh = m.mesh
+  j, k, l = locate(mesh, s)
+  V = [mesh.loc[t][r] for r in 1:2, t in (j, k, l)]
   vertex = (m.vertex[j], m.vertex[k], m.vertex[l])
-  alpha = barycentric(s, [p[1] q[1] r[1]; p[2] q[2] r[2]])
+  alpha = barycentric(s, V)
   clamp!(alpha, 1e-12, 1.0)
   alpha .= alpha / sum(alpha)
   return alpha[1] * vertex[1].beta +
@@ -475,67 +579,60 @@ end
 #
 # PREDICTION
 #
-function assemble_mixture(x, s, m, tri, id2vertex, points)
-    j, k, l = find_triangle(tri, s; concavity_protection = true) |> sort
-    p, q, r = points[j], points[k], points[l]
-    j, k, l = id2vertex[j], id2vertex[k], id2vertex[l]
+function assemble_mixture(x, s, m::SpatialVertexModel; XN = zeros(0))
+    mesh = m.mesh
+    offset = dot(XN, m.beta_N)
+    j, k, l = locate(mesh, s)
     vertex = (m.vertex[j], m.vertex[k], m.vertex[l])
-    alpha = barycentric(s, [p[1] q[1] r[1]; p[2] q[2] r[2]])
+    alpha = barycentric(s, [mesh.loc[t][r] for r in 1:2, t in (j, k, l)])
     clamp!(alpha, 1e-12, 1.0)
     alpha .= alpha / sum(alpha)
     return MixtureModel(
-      [create_component(v.family, v.link, dot(x, v.beta), v.dispersion) for v in vertex],
+      [create_component(v.family, v.link, dot(x, v.beta) + offset, v.dispersion) for v in vertex],
       alpha
     )
 end
 
-function assemble_mixture(family, link, x, s, B, Φ, tri, id2vertex, points)
-    j, k, l = find_triangle(tri, s; concavity_protection = true) |> sort
-    p, q, r = points[j], points[k], points[l]
-    vertex_index = id2vertex[j], id2vertex[k], id2vertex[l]
-    alpha = barycentric(s, [p[1] q[1] r[1]; p[2] q[2] r[2]])
+# `offset` is the shared contribution x_Nᵀβ_N, if any
+function assemble_mixture(family, link, x, s, B, Φ, mesh::VertexMesh; offset = 0.0)
+    vertex_index = locate(mesh, s)
+    alpha = barycentric(s, [mesh.loc[t][r] for r in 1:2, t in vertex_index])
     return @views MixtureModel(
-      [create_component(family, link, dot(x, B[:,idx]), Φ[idx]) for idx in vertex_index],
+      [create_component(family, link, dot(x, B[:,idx]) + offset, Φ[idx]) for idx in vertex_index],
       alpha
     )
 end
 
-function _assemble_mixture_(x, s, m, tri, id2vertex, points, buffers)
+# `offset` is the shared contribution x_Nᵀβ_N, if any
+function _assemble_mixture_(x, s, m::SpatialVertexModel, buffers, offset = 0.0)
   prob, alpha = buffers
-  j, k, l = find_triangle(tri, s; concavity_protection = true) |> sort
-  p, q, r = points[j], points[k], points[l]
-  j, k, l = id2vertex[j], id2vertex[k], id2vertex[l]
+  mesh = m.mesh
+  j, k, l = locate(mesh, s)
   vertex = (m.vertex[j], m.vertex[k], m.vertex[l])
-  barycentric!(alpha, s, [p[1] q[1] r[1]; p[2] q[2] r[2]])
+  barycentric!(alpha, s, [mesh.loc[t][r] for r in 1:2, t in (j, k, l)])
   clamp!(alpha, 1e-12, 1.0)
   alpha .= alpha / sum(alpha)
   for (i, v) in enumerate(vertex)
-    prob[i] = create_component(v.family, v.link, dot(x, v.beta), v.dispersion)
+    prob[i] = create_component(v.family, v.link, dot(x, v.beta) + offset, v.dispersion)
   end
   return MixtureModel(prob, alpha)
 end
 
-function predict(X, S, m::SpatialVertexModel, tri; kind = :mean)
+function predict(m::SpatialVertexModel, X, S; XN = zeros(eltype(X), size(X, 1), 0), kind = :mean)
   yhat = zeros(size(X, 1))
   tmp = create_component(get_family(m), get_link(m), 0.0, 1.0)
   T = typeof(tmp)
   buffers = (Vector{T}(undef, 3), zeros(3))
-  predict!(yhat, X, S, m, tri, buffers; kind)
+  predict!(yhat, m, X, S, buffers; XN, kind)
 end
 
-function predict!(yhat, X, S, m, tri, buffers; kind = :mean)
-  indices = each_solid_vertex(tri) |> collect |> sort
-  id2vertex = Dict{Int,Int}(id => j for (j, id) in enumerate(indices))
-  points = get_points(tri)
-  _predict!_(yhat, X, S, m, tri, id2vertex, points, kind, buffers)
-end
-
-function _predict!_(yhat, X, S, m, tri, id2vertex, points, kind, buffers)
+function predict!(yhat, m::SpatialVertexModel, X, S, buffers; XN = zeros(eltype(X), size(X, 1), 0), kind = :mean)
+  check_XN(m, XN)
   !(m.state.is_transformed) && transform_parameters!(m)
   @views for i in axes(X, 1)
     s = S[:, i]
     x = X[i, :]
-    h = _assemble_mixture_(x, s, m, tri, id2vertex, points, buffers)
+    h = _assemble_mixture_(x, s, m, buffers, dot(XN[i, :], m.beta_N))
     
     yhat[i] = if kind == :mean
       mean(h)
@@ -547,28 +644,47 @@ function _predict!_(yhat, X, S, m, tri, id2vertex, points, kind, buffers)
   return yhat
 end
 
-function pit_residuals(y, X, S, m::SpatialVertexModel, tri)
+function average_response(m::SpatialVertexModel, s, X, XN; yhat = zeros(size(X, 1)), offset = zeros(size(X, 1)))
+  mesh = m.mesh
+  j, k, l = locate(mesh, s)
+  V = [mesh.loc[t][r] for r in 1:2, t in (j, k, l)]
+  vertex = (m.vertex[j], m.vertex[k], m.vertex[l])
+  alpha = barycentric(s, V)
+  clamp!(alpha, 1e-12, 1.0)
+  alpha .= alpha / sum(alpha)
+  mul!(offset, XN, m.beta_N)
+  mu = zeros(3)
+  for (i, v) in enumerate(vertex)
+    copyto!(yhat, offset)
+    mul!(yhat, X, v.beta, 1.0, 1.0)
+    @. yhat = meanfun(v.link, yhat)
+    mu[i] = mean(yhat)
+  end
+  return alpha[1] * mu[1] +
+  alpha[2] * mu[2] +
+  alpha[3] * mu[3]
+end
+
+function pit_residuals(m::SpatialVertexModel, y, X, S; XN = zeros(eltype(X), size(X, 1), 0))
   res = zeros(size(X, 1))
   tmp = create_component(get_family(m), get_link(m), 0.0, 1.0)
   T = typeof(tmp)
   buffers = (Vector{T}(undef, 3), zeros(3))
-  pit_residuals!(res, y, X, S, m, tri, buffers)
+  pit_residuals!(res, m, y, X, S, buffers; XN)
 end
 
-function pit_residuals!(res, y, X, S, m, tri, buffers)
+function pit_residuals!(res, m::SpatialVertexModel, y, X, S, buffers; XN = zeros(eltype(X), size(X, 1), 0))
   @inline function lse_update(m, s, t)
     t == -Inf && return m, s  # zero-weight / underflowed term
     t <= m ? (m, s + exp(t - m)) : (t, s * exp(m - t) + one(s))
   end
-  indices = each_solid_vertex(tri) |> collect |> sort
-  id2vertex = Dict{Int,Int}(id => j for (j, id) in enumerate(indices))
-  points = get_points(tri)
+  check_XN(m, XN)
   phi = m.vertex[1].dispersion
   !(m.state.is_transformed) && transform_parameters!(m)
   @views for i in axes(X, 1)
     s = S[:, i]
     x = X[i, :]
-    h = _assemble_mixture_(x, s, m, tri, id2vertex, points, buffers)
+    h = _assemble_mixture_(x, s, m, buffers, dot(XN[i, :], m.beta_N))
     mL, sL = -Inf, 0.0
     mU, sU = -Inf, 0.0
     for k in 1:3
