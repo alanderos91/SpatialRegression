@@ -119,6 +119,39 @@ function max_edge_constraint(tri, T, max_edge)
   return max(e1, e2, e3) > max_edge
 end
 
+struct DensitySizing{NNT,T}
+  tree::NNT             # KDTree over unique sites (2×S)
+  counts::Vector{Int}   # observations at each site
+  K::Int                # target n_eff per vertex
+  min_sites::Int        # distinct sites required in the disc
+  m::Int                # neighbours to scan
+  amin::T               # absolute area floor
+end
+
+DensitySizing(sites::AbstractMatrix, counts; K = 100, min_sites = 3, m = 256, amin = 0.0) =
+  DensitySizing(KDTree(sites), counts, K, min_sites, m, float(amin))
+
+function radius_for(f::DensitySizing, x, y)
+  idx, d = knn(f.tree, SA[x, y], f.m, true) # sorted by distance
+  c = 0
+  for (r, (i, di)) in enumerate(zip(idx, d))
+    c += f.counts[i]
+    (c >= f.K && r >= f.min_sites) && return di
+  end
+  return Inf  # too little data nearby: don't refine
+end
+
+function (f::DensitySizing)(tri, T)
+  i, j, k = triangle_vertices(T)
+  p, q, r = get_point(tri, i, j, k)
+  area = DelaunayTriangulation.triangle_area(p, q, r)
+  c = DelaunayTriangulation.triangle_centroid(p, q, r)
+  # Use the smallest radius over vertices and centroid, so a large triangle
+  # with a city in one corner still gets refined
+  rad = minimum(radius_for(f, getx(v), gety(v)) for v in (p, q, r, c))
+  return area > max(f.amin, π * rad^2 / 2)
+end
+
 _format_boundary_info_(::Nothing) = nothing
 _format_boundary_info_(bd::Vector{AbstractParametricCurve}) = [[c] for c in bd]
 _format_boundary_info_(bd) = bd
@@ -133,11 +166,49 @@ function _get_convex_hull_(points)
   return map(i -> copy(ch.points[i]), ch.vertices)
 end
 
+function _get_convex_hull_(points::AbstractVector{<:Tuple})
+  ch = DelaunayTriangulation.convex_hull(points)
+  return map(i -> ch.points[i], ch.vertices)
+end
+
+function _hull_centroid_(points)
+  cx = zero(float(first(points)[1]))
+  cy = zero(cx)
+  for p in points
+    cx += p[1]
+    cy += p[2]
+  end
+  n = length(points)
+  return cx / n, cy / n
+end
+
 function _expand_convex_hull!_(points, offset)
   # assumes points represents a convex hull
+  cx, cy = _hull_centroid_(points)
   for i in eachindex(points)
-    @. points[i] += offset * _sign(points[i])
+    p = points[i]
+    dx = p[1] - cx
+    dy = p[2] - cy
+    r = hypot(dx, dy)
+    iszero(r) && continue
+    p[1] += offset * dx / r
+    p[2] += offset * dy / r
   end
+  return points
+end
+
+function _expand_convex_hull!_(points::AbstractVector{<:Tuple}, offset)
+  # assumes points represents a convex hull
+  cx, cy = _hull_centroid_(points)
+  for i in eachindex(points)
+    x, y = points[i]
+    dx = x - cx
+    dy = y - cy
+    r = hypot(dx, dy)
+    iszero(r) && continue
+    points[i] = (x + offset * dx / r, y + offset * dy / r)
+  end
+  return points
 end
 
 function check_mesh_options(opt::T) where T
@@ -165,7 +236,7 @@ function default_mesh_options()
   )
 end
 
-function _expand_and_refine!_(mesh, opts, original_boundary)
+function _expand_and_refine!_(mesh, opts, original_boundary; sizing = nothing)
   if opts.offset > 0
     # Extend domain with a buffer region
     # inner_index = DelaunayTriangulation.get_all_boundary_nodes(mesh)
@@ -175,13 +246,13 @@ function _expand_and_refine!_(mesh, opts, original_boundary)
         push!(inner_index, index)
       end
     end
-    inner_boundary = Vector{Vector{Float64}}(undef, length(inner_index))
+    inner_boundary = Vector{Tuple{Float64,Float64}}(undef, length(inner_index))
     points = DelaunayTriangulation.get_points(mesh)
     for (i, index) in enumerate(inner_index)
-      inner_boundary[i] = copy(points[index])
+      inner_boundary[i] = points[index]
     end
     ch_points = _get_convex_hull_(inner_boundary)
-    S = hcat(ch_points...)
+    S = eltype(ch_points) <: Tuple ? stack(ch_points) : hcat(ch_points...)
     mask = create_preprocess_mask(S, KDTree(S), opts.cutoff)
     ch_points = ch_points[mask]
     _expand_convex_hull!_(ch_points, opts.offset)
@@ -194,8 +265,11 @@ function _expand_and_refine!_(mesh, opts, original_boundary)
   itr = (key => opts[key] for key in keys(opts) if !(key in ours))
   refine_kwargs = (; itr...)
 
+  edge_constraint = build_max_edge_constraint(; opts...)
+  constraint = isnothing(sizing) ? edge_constraint :
+    (tri, T) -> edge_constraint(tri, T) || sizing(tri, T)
   mesh = DelaunayTriangulation.refine!(mesh;
-    custom_constraint = build_max_edge_constraint(; opts...),
+    custom_constraint = constraint,
     refine_kwargs...
   )
 
@@ -207,6 +281,7 @@ function build_mesh(;
     boundary = nothing,
     inner = nothing,
     outer = nothing,
+    sizing = nothing,
     kwargs...,
   )
   # Sanity Checks
@@ -240,7 +315,7 @@ function build_mesh(;
   original_boundary = DelaunayTriangulation.get_all_segments(mesh1) |> deepcopy
 
   # Second pass: refine the inner domain
-  mesh2 = _expand_and_refine!_(mesh1, iopt, original_boundary)
+  mesh2 = _expand_and_refine!_(mesh1, iopt, original_boundary; sizing)
 
   # Third pass: triangulate full domain
   mesh3 = _expand_and_refine!_(mesh2, oopt, original_boundary)
@@ -248,6 +323,6 @@ function build_mesh(;
   return mesh3
 end
 
-export SizingField, AdaptiveDataConstraint
+export SizingField, AdaptiveDataConstraint, MaxEdgeConstraint, DensitySizing
 
 end # end module
