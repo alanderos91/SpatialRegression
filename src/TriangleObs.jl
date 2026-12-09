@@ -94,22 +94,40 @@ end
 nvertices(mesh::VertexMesh) = length(mesh.ids)
 
 """
-    locate(mesh::VertexMesh, s; snap::Bool = false)
+    locate(mesh::VertexMesh, s; kwargs...)
 
 Return the local labels `(j, k, l)`, sorted so that `j < k < l`, of the triangle containing `s`.
+
+## Optional Arguments
+
+- `max_attempts`: Limits the number of searches when a point is on the boundary.
+- `is_convex`: Used to trigger concavity protection on non-convex domains in `find_triangle()`.
+- `tol`: Tolerance for checking signed distance to mesh; i.e. dist < -tol. Negative values below the threshold are a signal that `s` lies outside `mesh`.
 """
 function locate(mesh::VertexMesh, s; kwargs...)
   j, k, l = locate(mesh.tri, s; kwargs...)
   return sort((mesh.id2loc[j], mesh.id2loc[k], mesh.id2loc[l]))
 end
 
+"""
+    locate(mesh::Triangulation, s; kwargs...)
+
+Return the local labels `(j, k, l)`, sorted so that `j < k < l`, of the triangle containing `s`.
+
+## Optional Arguments
+
+- `max_attempts`: Limits the number of searches when a point is on the boundary.
+- `is_convex`: Used to trigger concavity protection on non-convex domains in `find_triangle()`.
+- `tol`: Tolerance for checking signed distance to mesh; i.e. dist < -tol. Negative values below the threshold are a signal that `s` lies outside `mesh`.
+"""
 function locate(mesh::Triangulation, s;
   max_attempts::Int = 20,
   is_convex = false,
+  tol = 0.0,
   )
   #
   # First check that the point s lies within the region covered by the mesh.
-  if DelaunayTriangulation.dist(mesh, s) < 0
+  if DelaunayTriangulation.dist(mesh, s) < -tol
     throw(ArgumentError("The point $(s) has a negative distance to `mesh`, indicating it lies outside its boundary."))
   end
   # Now we know `s` is within the boundary, so it makes sense to search for it.

@@ -564,9 +564,15 @@ _get_view_(dst::Matrix, n, ::ObsDim{2}) = view(dst, :, 1:n)
 #
 # COEFFICIENTS
 #
-function coefficients(m::SpatialVertexModel, s)
+"""
+    coefficients(m::SpatialVertexModel, s; kwargs...)
+
+Retrieve the interpolated coefficient estimate `β(s)`. All `kwargs`
+are passed to `locate()` for identifying the enclosing triangle.
+"""
+function coefficients(m::SpatialVertexModel, s; kwargs...)
   mesh = m.mesh
-  j, k, l = locate(mesh, s)
+  j, k, l = locate(mesh, s; kwargs...)
   V = [mesh.loc[t][r] for r in 1:2, t in (j, k, l)]
   vertex = (m.vertex[j], m.vertex[k], m.vertex[l])
   alpha = barycentric(s, V)
