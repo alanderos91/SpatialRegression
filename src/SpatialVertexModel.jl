@@ -45,7 +45,7 @@ function create_vertex_set(
   id2vertex = mesh.id2loc
 
   # This assumes triangles in tobs are labeled using OUR scheme, not the one in the triangulation.
-  wmin, wmax = Inf, -Inf
+  sumw, nw = 0.0, 0
   for (j, id) in enumerate(mesh.ids)
     # count the total number of samples incident with vertex j
     nobs, part, triangles = 0, UnitRange{Int}[], Int[]
@@ -65,9 +65,9 @@ function create_vertex_set(
     # initialize weights
     weights = ones(nneighbors)
     for (k, other) in enumerate(DelaunayTriangulation.iterated_neighbourhood(tri, id, 1))
-      weights[k] = DelaunayTriangulation.dist(get_point(tri, id), get_point(tri, other))
-      wmin = min(wmin, weights[k])
-      wmax = max(wmax, weights[k])
+      weights[k] = 1 / DelaunayTriangulation.dist(get_point(tri, id), get_point(tri, other))
+      sumw += weights[k]
+      nw += 1
     end
 
     push!(vertex,
@@ -75,8 +75,9 @@ function create_vertex_set(
     )
   end
   
+  wmean = sumw / nw
   for v in vertex
-    v.weights .= v.weights
+    @. v.weights = v.weights / wmean
   end
 
   return vertex
