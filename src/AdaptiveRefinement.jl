@@ -8,7 +8,7 @@ struct SizingField{NNT <: NNTree}
 end
 
 function build_sizing_field(data;
-  metric::PreMetric = Euclidean(),
+  metric::MinkowskiMetric = Euclidean(),
   kwargs...)
   # KDTree should suffice for 2D and 3D
   nnt = KDTree(data, metric)
@@ -132,7 +132,11 @@ DensitySizing(sites::AbstractMatrix, counts; K = 100, min_sites = 3, m = 256, am
   DensitySizing(KDTree(sites), counts, K, min_sites, m, float(amin))
 
 function radius_for(f::DensitySizing, x, y)
-  idx, d = knn(f.tree, SA[x, y], f.m, true) # sorted by distance
+  # sorted by distance
+  idx, d = knn(f.tree, SA[x, y], 
+    min(f.m, length(f.tree.data)), # guard on small meshes
+    true
+  )
   c = 0
   for (r, (i, di)) in enumerate(zip(idx, d))
     c += f.counts[i]
@@ -153,62 +157,48 @@ function (f::DensitySizing)(tri, T)
 end
 
 _format_boundary_info_(::Nothing) = nothing
-_format_boundary_info_(bd::Vector{AbstractParametricCurve}) = [[c] for c in bd]
+_format_boundary_info_(bd::Vector{<:AbstractParametricCurve}) = [[c] for c in bd]
 _format_boundary_info_(bd) = bd
-
-function _sign(x, tol = eps(typeof(x)))
-  absx = abs(x)
-  return ifelse(absx < tol, zero(x), x / absx)
-end
-
-function _get_convex_hull_(points)
-  ch = DelaunayTriangulation.convex_hull(points)
-  return map(i -> copy(ch.points[i]), ch.vertices)
-end
 
 function _get_convex_hull_(points::AbstractVector{<:Tuple})
   ch = DelaunayTriangulation.convex_hull(points)
   return map(i -> ch.points[i], ch.vertices)
 end
 
-function _hull_centroid_(points)
-  cx = zero(float(first(points)[1]))
-  cy = zero(cx)
-  for p in points
-    cx += p[1]
-    cy += p[2]
-  end
+"""
+    _dilate_convex_hull_(points, offset; max_angle = π/8)
+
+Minkowski sum of a convex polygon with a disc of radius `offset`.
+`points` are the hull vertices (not closed). Each edge is shifted outward by
+`offset`; each corner is replaced by a circular arc discretized with angular
+step at most `max_angle`.
+"""
+function _dilate_convex_hull_(points::AbstractVector{<:Tuple}, offset; max_angle = π/8)
   n = length(points)
-  return cx / n, cy / n
-end
+  # enforce counter-clockwise orientation (signed area > 0)
+  A = sum(points[i][1]*points[mod1(i+1,n)][2] - points[mod1(i+1,n)][1]*points[i][2] for i in 1:n)
+  pts = A < 0 ? reverse(points) : points
 
-function _expand_convex_hull!_(points, offset)
-  # assumes points represents a convex hull
-  cx, cy = _hull_centroid_(points)
-  for i in eachindex(points)
-    p = points[i]
-    dx = p[1] - cx
-    dy = p[2] - cy
-    r = hypot(dx, dy)
-    iszero(r) && continue
-    p[1] += offset * dx / r
-    p[2] += offset * dy / r
-  end
-  return points
-end
+  outward(a, b) = (dx = b[1]-a[1]; dy = b[2]-a[2]; L = hypot(dx, dy); (dy/L, -dx/L))
 
-function _expand_convex_hull!_(points::AbstractVector{<:Tuple}, offset)
-  # assumes points represents a convex hull
-  cx, cy = _hull_centroid_(points)
-  for i in eachindex(points)
-    x, y = points[i]
-    dx = x - cx
-    dy = y - cy
-    r = hypot(dx, dy)
-    iszero(r) && continue
-    points[i] = (x + offset * dx / r, y + offset * dy / r)
+  out = Tuple{Float64,Float64}[]
+  for i in 1:n
+    v  = pts[i]
+    n1 = outward(pts[mod1(i-1, n)], v)    # incoming edge
+    n2 = outward(v, pts[mod1(i+1, n)])    # outgoing edge
+    θ1 = atan(n1[2], n1[1])
+    Δ  = mod(atan(n2[2], n2[1]) - θ1, 2π) # exterior (turning) angle, in [0, π)
+    if Δ < sqrt(eps())                    # collinear vertex: single shifted point
+      push!(out, (v[1] + offset*n1[1], v[2] + offset*n1[2]))
+      continue
+    end
+    k = ceil(Int, Δ / max_angle)
+    for j in 0:k
+      θ = θ1 + Δ * j / k
+      push!(out, (v[1] + offset*cos(θ), v[2] + offset*sin(θ)))
+    end
   end
-  return points
+  return out
 end
 
 function check_mesh_options(opt::T) where T
@@ -217,7 +207,7 @@ function check_mesh_options(opt::T) where T
   @assert hasfield(T, :cutoff)
 
   if opt.offset < 0
-    throw(ArgumentError("The `offest` must be non-negative. Use `offset = 0.0` to use Von Neumann boundary conditions."))
+    throw(ArgumentError("The `offset` must be non-negative. Use `offset = 0.0` to use Von Neumann boundary conditions."))
   end
 
   if opt.max_edge <= 0
@@ -255,9 +245,16 @@ function _expand_and_refine!_(mesh, opts, original_boundary; sizing = nothing)
     S = eltype(ch_points) <: Tuple ? stack(ch_points) : hcat(ch_points...)
     mask = create_preprocess_mask(S, KDTree(S), opts.cutoff)
     ch_points = ch_points[mask]
-    _expand_convex_hull!_(ch_points, opts.offset)
+    ch_points = _dilate_convex_hull_(ch_points, opts.offset;
+      max_angle = min(π/8, opts.max_edge / opts.offset)
+    )
+    # Keep `points` intact so `original_boundary` indices stay valid;
+    # drop only hull points that coincide with an existing point.
+    P = eltype(points) <: Tuple ? stack(points) : reduce(hcat, points)
+    ptree = KDTree(P)
+    new_points = filter(p -> isempty(inrange(ptree, SA[p[1], p[2]], opts.cutoff)), ch_points)
     mesh = DelaunayTriangulation.triangulate(
-      unique!([deepcopy(points); ch_points]),
+      [deepcopy(points); new_points],
       segments = original_boundary,
     )
   end
@@ -291,7 +288,7 @@ function build_mesh(;
   # Now we know there *something* to triangulate.
   maybe_data = something(data, Vector{Float64}[])
   if !isempty(maybe_data) maybe_data = deepcopy(maybe_data) end
-  dtboundary = _format_boundary_info_(boundary)
+  dtboundary = _format_boundary_info_(deepcopy(boundary))
 
   # Validate mesh options: default behavior is von Neumann boundary conditions
   if isnothing(inner)
