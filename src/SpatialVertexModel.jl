@@ -385,6 +385,9 @@ Returns `(nfail, dmax)`: the number of failed line searches (those `βⱼ` are u
 largest Newton decrement over vertices.
 """
 function update_coefficients!(model, opt, nchunks)
+  # helper function to:
+  #   1: accumulate linesearch failures
+  #   2: compute the largest decrement
   reduce_stats(a, b) = (a[1] + b[1], max(a[2], b[2]))
   workitr = ChannelLike(eachvertex(model))
   nfail, dmax = @safe_blas begin

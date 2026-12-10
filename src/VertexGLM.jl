@@ -699,6 +699,14 @@ function _assemble_mixture_(x, s, m::SpatialVertexModel, buffers, offset = 0.0)
   return MixtureModel(prob, alpha)
 end
 
+"""
+    predict(model, X, S; XN, kind = :mean)
+
+Predicted response for row `i` of `X` at location `S[:, i]`. With `kind = :mean` this is the
+mean of the fitted mixture; for `ALD(τ)` fits that is the mean of the fitted distribution,
+not its τ-quantile. `kind = :mode` gives the mixture mode and is currently available for
+Normal fits only. `XN` holds the covariates for the shared coefficients, if the model has any.
+"""
 function predict(m::SpatialVertexModel, X, S; XN = zeros(eltype(X), size(X, 1), 0), kind = :mean)
   yhat = zeros(size(X, 1))
   buffers = mixture_buffers(m)
@@ -706,6 +714,7 @@ function predict(m::SpatialVertexModel, X, S; XN = zeros(eltype(X), size(X, 1), 
 end
 
 function predict!(yhat, m::SpatialVertexModel, X, S, buffers; XN = zeros(eltype(X), size(X, 1), 0), kind = :mean)
+  kind in (:mean, :mode) || throw(ArgumentError("kind must be :mean or :mode, got $(repr(kind))."))
   check_XN(m, XN)
   @views for i in axes(X, 1)
     s = S[:, i]
@@ -722,21 +731,21 @@ function predict!(yhat, m::SpatialVertexModel, X, S, buffers; XN = zeros(eltype(
 end
 
 function average_response(m::SpatialVertexModel, s, X, XN; yhat = zeros(size(X, 1)), offset = zeros(size(X, 1)))
-    alpha = zeros(3)
+  check_XN(m, XN)
+  alpha = zeros(3)
   vertex = map(t -> m.vertex[t], locate_barycentric!(alpha, zeros(2, 3), m.mesh, s))
   mul!(offset, XN, m.beta_N)
   mu = zeros(3)
   for (i, v) in enumerate(vertex)
     copyto!(yhat, offset)
-    mul!(yhat, X, v.beta, 1.0, 1.0)
-    @. yhat = meanfun(v.link, yhat)
-    mu[i] = mean(yhat)
+    mul!(yhat, X, v.beta, 1.0, 1.0)   # yhat holds η here
+    disp = user_dispersion(v)
+    mu[i] = mean(eta -> mean(create_component(v.family, v.link, eta, disp)), yhat)
   end
   return alpha[1] * mu[1] +
   alpha[2] * mu[2] +
   alpha[3] * mu[3]
 end
-
 function pit_residuals(m::SpatialVertexModel, y, X, S; XN = zeros(eltype(X), size(X, 1), 0))
   res = zeros(size(X, 1))
   buffers = mixture_buffers(m)
