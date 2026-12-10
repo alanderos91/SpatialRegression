@@ -306,8 +306,9 @@ function mm_update_coef!(penalty::AbstractPenalty, g::CoefficientSurrogate, v::V
   else
     Δ[1] = ∇L[1] / ∇²L[1]
   end
-  linesearch!(g, v.beta_new, v.beta, Δ, g.opt.backtrack)
-  return v
+  dec = dot(∇L, Δ) / 2   # Newton decrement: decrease of the local surrogate predicted by the full step
+  t = linesearch!(g, v.beta_new, v.beta, Δ, g.opt.backtrack)
+  return v, t, dec
 end
 
 """
@@ -398,6 +399,8 @@ function fitmodel(::Type{VertexGLM}, yfull, Xfull, Sfull, tri;
   opt = (; lambda, backtrack, verbose, nchunks, smooth_max, smooth_min, smooth_itr, smooth_rtol)
   iter, model, nlogl = _fitmodel_loop_(model, maxiter, tol, opt)
   model.state.converged || @warn "The fit did not converge in $(maxiter) iterations." tol
+  model.state.lsfailure > 0 && @warn "The line search failed $(model.state.lsfailure) times; those updates were skipped." backtrack
+  return iter, model, nlogl
   return iter, model, nlogl
 end
 
@@ -419,17 +422,21 @@ function _fitmodel_loop_(model::SpatialVertexModel{V}, maxiter, tol, opt) where 
   nlogl_prev = zero(nlogl)
   iter = 0
   converged = false
+  nfail = 0
+  dmax = Inf
 
   while iter < maxiter && !converged
     iter += 1
 
     # Visit each vertex once to update local regression coefficients
-    update_coefficients!(model, opt, nchunks)
+    nfail_iter, dmax = update_coefficients!(model, opt, nchunks)
 
     # Re-anchor, then update shared coefficients with every βⱼ fixed
     if has_shared(model)
       update_caches!(model; nchunks)
-      update_shared_coefficients!(model, opt, nchunks)
+      nfail_N, dec_N = update_shared_coefficients!(model, opt, nchunks)
+      nfail_iter += nfail_N
+      dmax = max(dmax, dec_N)
     end
 
     # Visit each vertex once to update auxiliary parameters
@@ -440,9 +447,11 @@ function _fitmodel_loop_(model::SpatialVertexModel{V}, maxiter, tol, opt) where 
     update_caches!(model; nchunks)
     nlogl_prev = nlogl
     nlogl = f(lambda; nchunks)
-    verbose && @show iter, nlogl, nlogl_prev - nlogl
+    verbose && @show iter, nlogl, nlogl_prev - nlogl, dmax, nfail_iter
     @assert is_approx_decrease(nlogl, nlogl_prev, sqrt(eps()))
-    converged = abs(nlogl - nlogl_prev) <= (1 + abs(nlogl_prev)) * tol
+    # No single update is predicted to lower the objective by more than tol
+    converged = dmax <= tol
+    nfail += nfail_iter
 
     # A new smoothing level defines a new objective: re-baseline
     if update_smoothing!(model, opt, iter)
@@ -456,7 +465,7 @@ function _fitmodel_loop_(model::SpatialVertexModel{V}, maxiter, tol, opt) where 
   nlogl = report_negloglik(model, nchunks)
 
   # Reflect updated state in model
-  model = Accessors.@set model.state = FittedState(true, converged, lambda)
+  model = Accessors.@set model.state = FittedState(true, converged, lambda, nfail, dmax)
 
   return iter, model, nlogl
 end

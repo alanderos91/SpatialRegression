@@ -2,6 +2,8 @@ struct FittedState
   is_fitted::Bool
   converged::Bool
   lambda::Float64
+  lsfailure::Int         # number of linsearch failures
+  decrement::Float64  # largest decrement in the last update
 end
 
 struct SpatialVertexModel{V <: AbstractVertexModel, P <: AbstractPenalty, C, M <: VertexMesh} <: AbstractSpatialModel
@@ -17,7 +19,7 @@ end
 
 function SpatialVertexModel(mesh, triobs, vertex, penalty, caches)
   q = size(first(triobs).XN, 2)
-  state = FittedState(false, false, 0.0)
+  state = FittedState(false, false, 0.0, 0, Inf)
   return SpatialVertexModel(mesh, triobs, vertex, zeros(q), zeros(q), penalty, caches, state)
 end
 
@@ -376,24 +378,42 @@ end
 #
 # ESTIMATION
 #
+"""
+One MM step for every vertex coefficient vector `βⱼ`, in parallel.
+
+Returns `(nfail, dmax)`: the number of failed line searches (those `βⱼ` are unchanged) and the
+largest Newton decrement over vertices.
+"""
 function update_coefficients!(model, opt, nchunks)
-  workspace = ChannelLike(model.caches.workspace)
+  reduce_stats(a, b) = (a[1] + b[1], max(a[2], b[2]))
   workitr = ChannelLike(eachvertex(model))
-  @safe_blas begin
-    tforeach(1:nchunks; chunking = false) do _
-      map(workspace) do wrk
-        for v in workitr
-          local g = CoefficientSurrogate(v.index, model, opt)
-          if isempty(v.triangles)
-            # Case: Incident observation sets are empty
-            # Update the coefficients using the penalty term
-            model.vertex[v.index] = update_empty_case!(model.penalty, v, v.weights, model.caches)
-          else
-            # Case: There is at least one non-empty observation set
-            model.vertex[v.index] = mm_update_coef!(model.penalty, g, v, model.triobs, wrk, model.caches)
-          end
-        end
+  nfail, dmax = @safe_blas begin
+    @tasks for i in 1:nchunks
+      @set begin
+        chunking = false
+        reducer = reduce_stats
+        outputtype = Tuple{Int,Float64}
       end
+      local wrk = model.caches.workspace[i]
+      local nfail = 0
+      local dmax = 0.0
+      for v in workitr
+        g = CoefficientSurrogate(v.index, model, opt)
+        if isempty(v.triangles)
+          # Case: Incident observation sets are empty
+          # Update the coefficients using the penalty term
+          model.vertex[v.index] = update_empty_case!(model.penalty, v, v.weights, model.caches)
+          # The update is the exact minimizer of a quadratic surrogate, so the decrease is the decrement
+          dec = g(v.beta) - g(v.beta_new)
+        else
+          # Case: There is at least one non-empty observation set
+          v_new, t, dec = mm_update_coef!(model.penalty, g, v, model.triobs, wrk, model.caches)
+          model.vertex[v.index] = v_new
+          nfail += iszero(t)
+        end
+        dmax = max(dmax, dec)
+      end
+      (nfail, dmax)
     end
   end nchunks=nchunks
 
@@ -402,7 +422,7 @@ function update_coefficients!(model, opt, nchunks)
     @. v.beta = v.beta_new
   end
 
-  return nothing
+  return nfail, dmax
 end
 
 function update_dispersion!(model, opt, nchunks)
@@ -443,7 +463,7 @@ Requires caches anchored at the current `(B, beta_N)`. Minimizes the surrogate
 then refreshes the per-vertex offsets. Caches must be updated afterwards.
 """
 function update_shared_coefficients!(model, opt, nchunks)
-  has_shared(model) || return nothing
+  has_shared(model) || return (0, 0.0)
   add_pair(a, b) = (a[1] .+ b[1], a[2] .+ b[2])
   q = nvar_shared(model)
   xi = model.caches.xi[]
@@ -467,9 +487,10 @@ function update_shared_coefficients!(model, opt, nchunks)
 
   Δ = model.caches.workspace_N
   ldiv!(Δ, cholesky!(Symmetric(∇²L, :U)), ∇L)
+  dec = dot(∇L, Δ) / 2   # Newton decrement of the shared surrogate
   g = SharedSurrogate(model, opt)
-  linesearch!(g, model.beta_N_new, model.beta_N, Δ, opt.backtrack)
+  t = linesearch!(g, model.beta_N_new, model.beta_N, Δ, opt.backtrack)
   set_param_shared_coeff!(model, model.beta_N_new)
 
-  return nothing
+  return Int(iszero(t)), dec
 end

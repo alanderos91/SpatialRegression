@@ -131,7 +131,6 @@ function linesearch!(f, βₙ₊₁, βₙ, Δ, backtrack)
     elseif step < backtrack
       t /= 2
     else
-      @warn("Backtracking failed after $(step) attempts!")
       @. βₙ₊₁ = βₙ
       t = zero(t)
       break
