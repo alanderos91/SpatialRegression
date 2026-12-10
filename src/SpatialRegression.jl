@@ -7,7 +7,7 @@ using ForwardDiff
 using DelaunayTriangulation
 using OhMyThreads: @localize, @tasks, @set, tmap, tforeach, ChannelLike
 using ChunkSplitters
-using GLM: glm, coef, dispersion
+using GLM: glm, coef
 using MLUtils
 
 import Distributions
@@ -40,9 +40,23 @@ include("TriangleObs.jl")
 include("SpatialVertexModel.jl")
 include("VertexGLM.jl")
 include("VertexQREG.jl")
+include("parameters.jl")
 export TriangleObs,
   VertexGLM,
   SpatialVertexModel
+export param_dispersion,
+  param_vertex_coeff,
+  param_shared_coeff,
+  param_lambda,
+  param_all,
+  set_param_dispersion!,
+  set_param_vertex_coeff!,
+  set_param_shared_coeff!,
+  vertex_locations,
+  vertex_ids,
+  vertex_nobs,
+  get_family,
+  get_link
 
 include("penalty.jl")
 export L2Squared, L1Approx
