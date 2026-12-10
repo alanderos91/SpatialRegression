@@ -253,9 +253,14 @@ function _expand_and_refine!_(mesh, opts, original_boundary; sizing = nothing)
     P = eltype(points) <: Tuple ? stack(points) : reduce(hcat, points)
     ptree = KDTree(P)
     new_points = filter(p -> isempty(inrange(ptree, SA[p[1], p[2]], opts.cutoff)), ch_points)
+    # Points deleted during refinement remain in `points`; re-inserting them creates
+    # (near-)duplicate vertices. Keep the vector so indices stay valid, but skip them.
+    live = Set(DelaunayTriangulation.each_solid_vertex(mesh))
+    skip = [i for i in eachindex(points) if !(i in live)]
     mesh = DelaunayTriangulation.triangulate(
-      [deepcopy(points); new_points],
+      [deepcopy(points); new_points];
       segments = original_boundary,
+      skip_points = skip,
     )
   end
   ours = (:offset, :cutoff, :max_edge)

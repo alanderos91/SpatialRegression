@@ -79,6 +79,7 @@ end
 function VertexMesh(tri::Triangulation)
   # Make sure `tri` has necessary ghost triangles
   DelaunayTriangulation.add_ghost_triangles!(tri)
+  check_vertex_spacing(tri)
   # Handle bookkeeping between our model's vertices and the triangulation
   ids = each_solid_vertex(tri) |> collect |> sort
   loc = Vector{NTuple{2,Float64}}(undef, length(ids))
@@ -89,6 +90,25 @@ function VertexMesh(tri::Triangulation)
     id2loc[id] = j
   end
   return VertexMesh(tri, ids, id2loc, loc)
+end
+
+"""
+Throw an `ArgumentError` if some edge of `tri` is shorter than `rtol` times
+the median edge length. Near-duplicate vertices make the penalty weights
+degenerate.
+"""
+function check_vertex_spacing(tri; rtol = 1e-8)
+  d = [DelaunayTriangulation.dist(DelaunayTriangulation.get_point(tri, e[1]), DelaunayTriangulation.get_point(tri, e[2]))
+       for e in DelaunayTriangulation.each_solid_edge(tri)]
+  sort!(d)
+  dmin, dmed = first(d), d[cld(length(d), 2)]
+  if dmin <= rtol * dmed
+    throw(ArgumentError(
+      "The mesh has an edge of length $(dmin) (median $(dmed)): some vertices nearly coincide. " *
+      "Rebuild the mesh without near-duplicate points."
+    ))
+  end
+  return nothing
 end
 
 nvertices(mesh::VertexMesh) = length(mesh.ids)
