@@ -119,17 +119,13 @@ end
 # INITIALIZATION HEURISTICS
 #
 function initialize!(model::SpatialVertexModel)
-  # Shared coefficients first, so that local fits can treat them as an offset
-  if has_shared(model)
-    initialize_shared_coefficients!(model)
-    update_offsets!(model)
-  end
-  for v in eachvertex(model)
-    if !isempty(v.triangles)
-      model.vertex[v.index] = initialize_coefficients!(v, model.triobs; use_offset = has_shared(model))
-    end
-  end
+  # ALD should start from the mean fit
+  family = get_family(model) isa ALD ? Normal() : get_family(model)
+  beta, beta_N = global_glm_coefficients(model.triobs, family, get_link(model))
+  set_param_shared_coeff!(model, beta_N)  # also refreshes offsets
+  set_param_vertex_coeff!(model, repeat(beta, 1, nvertices(model)))
   _set_phi!(model, 1.0)
+  return model
 end
 #
 # ITERATION

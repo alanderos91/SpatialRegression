@@ -7,7 +7,6 @@ using ForwardDiff
 using DelaunayTriangulation
 using OhMyThreads: @localize, @tasks, @set, tmap, tforeach, ChannelLike
 using ChunkSplitters
-using GLM: glm, coef
 using MLUtils
 
 import Distributions

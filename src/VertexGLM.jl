@@ -181,37 +181,80 @@ end
 #
 # UPDATES
 #
-function initialize_coefficients!(v::VertexGLM, triobs; use_offset::Bool = false)
-  X = similar(v.beta, length(v.d), length(v.beta))
-  y = similar(v.beta, length(v.d))
-  for (k, idxrange) in zip(v.triangles, v.part)
-    T = triobs[k]
-    X[idxrange, :] .= T.X
-    y[idxrange] .= T.y
-  end
-  family = v.family isa ALD ? Normal() : v.family
-  if use_offset
-    fitted = glm(X, y, family, v.link; offset = v.offset)
-  else
-    fitted = glm(X, y, family, v.link)
-  end
-  v.beta .= coef(fitted)
-  return v
+function _global_linpred!(eta, T::TriangleObs, theta, p)
+  # η = X θ[1:p] + XN θ[p+1:end] for the rows of one triangle
+  mul!(eta, T.X, view(theta, 1:p))
+  mul!(eta, T.XN, view(theta, p+1:length(theta)), true, true)
+  return eta
 end
 
 """
-Initialize `beta_N` from a single global GLM of `y` on `[X XN]`, ignoring spatial structure.
+Negative log-likelihood of a single GLM with dispersion 1.
 """
-function initialize_shared_coefficients!(model::SpatialVertexModel{<:VertexGLM})
-  triobs = model.triobs
-  v = first(model.vertex)
-  y = reduce(vcat, (T.y for T in triobs))
-  M = reduce(vcat, (hcat(T.X, T.XN) for T in triobs))
-  family = v.family isa ALD ? Normal() : v.family
-  fitted = glm(M, y, family, v.link)
-  p = size(first(triobs).X, 2)
-  model.beta_N .= coef(fitted)[p+1:end]
-  return model
+struct GlobalGLMObjective{D,L}
+  triobs::Vector{TriangleObs}
+  family::D
+  link::L
+  p::Int
+  eta::Vector{Float64}   # buffer, length = largest triangle
+end
+
+function (f::GlobalGLMObjective)(theta)
+  nll = zero(Float64)
+  for T in f.triobs
+    eta = _global_linpred!(view(f.eta, eachindex(T.y)), T, theta, f.p)
+    for (i, y) in enumerate(T.y)
+      mu = meanfun(f.link, eta[i])
+      nll -= GLMUtilities.logpdf(y, mu, one(Float64), eta[i], f.family, f.link)
+    end
+  end
+  return nll
+end
+
+"""
+    global_glm_coefficients(triobs, family, link; maxiter = 50, tol = 1e-8, backtrack = 10)
+
+Fit one GLM of `y` on `[X XN]` across all triangles by Fisher scoring.
+Streams over `triobs` to avoid data duplication. Returns `(beta, beta_N)`.
+"""
+function global_glm_coefficients(triobs::Vector{TriangleObs}, family, link;
+  maxiter::Int = 50,
+  tol::Real = 1e-8,
+  backtrack::Int = 10,
+  )
+  #
+  p, q = size(first(triobs).X, 2), size(first(triobs).XN, 2)
+  m = p + q
+  theta, theta_new = zeros(m), zeros(m)
+  ∇, H, Δ, xt = zeros(m), zeros(m, m), zeros(m), zeros(m)
+  f = GlobalGLMObjective(triobs, family, link, p, zeros(maximum(T -> length(T.y), triobs)))
+
+  nll = f(theta)
+  converged = false
+  for _ in 1:maxiter
+    fill!(∇, 0); fill!(H, 0)
+    for T in triobs
+      eta = _global_linpred!(view(f.eta, eachindex(T.y)), T, theta, p)
+      for (i, y) in enumerate(T.y)
+        mu = meanfun(link, eta[i])
+        d, r = irls_pair(family, link, y, eta[i], mu, one(Float64), one(Float64))
+        copyto!(xt, 1, view(T.X, i, :), 1, p)
+        copyto!(xt, p+1, view(T.XN, i, :), 1, q)
+        BLAS.axpy!(-d*r, xt, ∇)        # gradient of the negative log-likelihood
+        BLAS.syr!('U', d, xt, H)       # Fisher information (upper triangle)
+      end
+    end
+    ldiv!(Δ, cholesky!(Symmetric(H, :U)), ∇)
+    t = linesearch!(f, theta_new, theta, Δ, backtrack)
+    iszero(t) && break                  # no decrease along the scoring direction
+    nll_new = f(theta_new)
+    copyto!(theta, theta_new)
+    converged = abs(nll - nll_new) <= tol * (1 + abs(nll))
+    nll = nll_new
+    converged && break
+  end
+  converged || @warn "Global GLM initialization did not converge; continuing from the last iterate."
+  return theta[1:p], theta[p+1:end]
 end
 
 function mm_update_coef!(penalty::AbstractPenalty, g::CoefficientSurrogate, v::VertexGLM, triobs::Vector{TriangleObs}, workspace, caches)
