@@ -1,5 +1,5 @@
 struct VertexGLM{D <: UnivariateDistribution, L <: Link} <: AbstractVertexModel
-  index::Int                  # vertex index, needed for consitency with triangulation
+  index::Int                  # vertex index, needed for consistency with triangulation
   part::Vector{UnitRange{Int}}# partition of indices into incident triangles
   triangles::Vector{Int}      # index set representing incident triangles
   neighbors::Vector{Int}      # index set representing neighboring vertices in penalty
@@ -19,7 +19,7 @@ struct VertexGLM{D <: UnivariateDistribution, L <: Link} <: AbstractVertexModel
   dispersion::Float64         # inverse dispersion ϕ (internal)
 end
 
-# convenience accesors to hide implementation details
+# convenience accessors to hide implementation details
 get_family(v::VertexGLM) = v.family
 get_link(v::VertexGLM) = v.link
 needs_dispersion(v::VertexGLM) = needs_dispersion(get_family(v))
@@ -363,6 +363,15 @@ function local_deviance(::Normal, v::VertexGLM, triobs::Vector{TriangleObs}, wor
   return n_j, rss
 end
 
+"""
+    fitmodel(VertexGLM, y, X, S, tri; family, link, rho, kwargs...)
+
+Fit a spatial mixture of GLMs. Returns `(iter, model, nlogl)`.
+
+For `family = ALD(τ)` the pinball loss is smoothed during fitting, starting at
+`smooth_max` and decreasing to `smooth_min` over `smooth_itr` iterations, both 
+relative to the current scale estimate.
+"""
 function fitmodel(::Type{VertexGLM}, yfull, Xfull, Sfull, tri;
     XN = zeros(eltype(Xfull), size(Xfull, 1), 0),
     family::D = Normal(),
@@ -371,35 +380,45 @@ function fitmodel(::Type{VertexGLM}, yfull, Xfull, Sfull, tri;
     backtrack::Int = 5,
     tol::Real = 1e-3,
     rho::Real = 1.0,
+    smooth_max::Real = 10.0,   # ALD only
+    smooth_min::Real = 0.1,    # ALD only
+    smooth_itr::Real = 20,     # ALD only
+    smooth_rtol::Real = 0.1,   # ALD only
     nchunks::Int = Threads.nthreads(),
     verbose::Bool = false,
     kwargs...
-    # intercept = all(isequal(1), view(Xfull, :, 1)),
   ) where {D <: UnivariateDistribution, L <: Link}
-  # Initialize
+  check_family_link(family, link)
   VT = infer_vertex_type(VertexGLM, family, link)
   model = create_model(VT, yfull, Xfull, Sfull, tri; XN, nchunks, family, link, kwargs...)
   initialize!(model)
 
-  opt = (; rho, backtrack, verbose, nchunks)
-  _fitmodel_loop_(model, maxiter, tol, opt, true)
+  opt = (; rho, backtrack, verbose, nchunks, smooth_max, smooth_min, smooth_itr, smooth_rtol)
+  iter, model, nlogl = _fitmodel_loop_(model, maxiter, tol, opt)
+  model.state.converged || @warn "The fit did not converge in $(maxiter) iterations." tol
+  return iter, model, nlogl
 end
 
-function _fitmodel_loop_(model::SpatialVertexModel{V}, maxiter, tol, opt, needs_transform) where V <: VertexGLM
+function _fitmodel_loop_(model::SpatialVertexModel{V}, maxiter, tol, opt) where V <: VertexGLM
   # unpacking + convenient definitions
   rho, verbose, nchunks = opt.rho, opt.verbose, opt.nchunks
-  family = get_family(model)
+  update_phi = needs_dispersion(get_family(model))
   f = model
 
-  update_phi = needs_dispersion(family)
+  # For ALD the objective is the Moreau-smoothed likelihood at the current level ξ.
+  # ξ is fixed within an iteration, so each MM step must decrease that objective.
+  # When ξ changes between iterations the objective changes too: re-evaluate it as the new
+  # baseline and reset the convergence test. Other families never change ξ.
+  init_smoothing!(model, opt)
   update_caches!(model; nchunks)
 
   # Main loop
   nlogl = f(rho; nchunks)
   nlogl_prev = zero(nlogl)
   iter = 0
+  converged = false
 
-  while iter < maxiter && abs(nlogl - nlogl_prev) > (1 + abs(nlogl_prev)) * tol
+  while iter < maxiter && !converged
     iter += 1
 
     # Visit each vertex once to update local regression coefficients
@@ -417,20 +436,25 @@ function _fitmodel_loop_(model::SpatialVertexModel{V}, maxiter, tol, opt, needs_
 
     # Synchronize algorithm state and evaluate current model
     update_caches!(model; nchunks)
-
-    # Check convergence
     nlogl_prev = nlogl
     nlogl = f(rho; nchunks)
     verbose && @show iter, nlogl, nlogl_prev - nlogl
     @assert is_approx_decrease(nlogl, nlogl_prev, sqrt(eps()))
+    converged = abs(nlogl - nlogl_prev) <= (1 + abs(nlogl_prev)) * tol
+
+    # A new smoothing level defines a new objective: re-baseline
+    if update_smoothing!(model, opt, iter)
+      update_caches!(model; nchunks)
+      nlogl = f(rho; nchunks)
+      converged = false
+    end
   end
 
-  # Report negative log-likelihood without penalty
-  nlogl = eval_loss(model.triobs, model.vertex, model.caches; nchunks)
+  # Report the negative log-likelihood without penalty (exact pinball for ALD)
+  nlogl = report_negloglik(model, nchunks)
 
   # Reflect updated state in model
-  model = Accessors.@set model.state =
-    FittedState(true, false, rho)
+  model = Accessors.@set model.state = FittedState(true, converged, rho)
 
   return iter, model, nlogl
 end
@@ -449,10 +473,15 @@ function cv(::Type{VertexGLM}, yfull, Xfull, Sfull, tri;
     tol::Real = 1e-3,
     nchunks::Int = Threads.nthreads(),
     verbose::Bool = false,
+    smooth_max::Real = 10.0,   # ALD only
+    smooth_min::Real = 0.1,    # ALD only
+    smooth_itr::Real = 20,     # ALD only
+    smooth_rtol::Real = 0.1,   # ALD only
     penalty::P = L2Squared(),
     kwargs...
     # intercept = all(isequal(1), view(Xfull, :, 1)),
   ) where {D <: UnivariateDistribution, L <: Link, P <: AbstractPenalty}
+  check_family_link(family, link)
   # Build the mesh once; it is shared by every fold
   mesh = VertexMesh(tri)
   check_design(Xfull, XN)
@@ -471,8 +500,6 @@ function cv(::Type{VertexGLM}, yfull, Xfull, Sfull, tri;
   nvals = length(itr)
   nvar = size(Xfull, 2)
   VT = infer_vertex_type(VertexGLM, family, link)
-  PT = create_component(family, link, 0.0, 1.0) |> typeof
-  buffers = (Vector{PT}(undef, 3), zeros(3))
 
   score_tra = zeros(nvals, nfolds)
   score_val = zeros(nvals, nfolds)
@@ -480,6 +507,7 @@ function cv(::Type{VertexGLM}, yfull, Xfull, Sfull, tri;
 
   niter_tra = zeros(Int, nvals, nfolds)
   nlogl_tra = zeros(nvals, nfolds)
+  conv_tra  = falses(nvals, nfolds)
 
   times_fit = zeros(nvals, nfolds)
   times_tra = zeros(nvals, nfolds)
@@ -507,12 +535,13 @@ function cv(::Type{VertexGLM}, yfull, Xfull, Sfull, tri;
     for (i, rho) in enumerate(itr)
       verbose && println("Fold $(k), rho = $(round(rho, sigdigits=4))")
       # fit model with target hyperparameter + other fixed parameters
-      opt = (; rho, backtrack, verbose=false, nchunks)
-      fitstats = @timed _fitmodel_loop_(model, maxiter, tol, opt, false)
+      opt = (; rho, backtrack, verbose=false, nchunks, smooth_max, smooth_min, smooth_itr, smooth_rtol)
+      fitstats = @timed _fitmodel_loop_(model, maxiter, tol, opt)
 
       # record model fit information
       niter_tra[i,k] = fitstats.value[1]
       nlogl_tra[i,k] = fitstats.value[3]
+      conv_tra[i,k]  = fitstats.value[2].state.converged
       times_fit[i,k] = fitstats.time
 
       # score model on different subsets
@@ -535,12 +564,12 @@ function cv(::Type{VertexGLM}, yfull, Xfull, Sfull, tri;
     idx_cv, idx_tes, nfolds, train_prop,
     # cross validation results
     score_tra, score_val, score_tes,
-    times_fit, niter_tra, nlogl_tra,
+    times_fit, niter_tra, nlogl_tra, conv_tra,
     times_tra, times_val, times_tes,
     cv_scores,
     # optimal hyperparameter(s)
     grid_rho,
-    best_score = cv_scores,
+    best_score = cv_scores[idx],
     best_rho,
     best_rho_index = idx,
   )

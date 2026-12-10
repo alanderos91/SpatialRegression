@@ -20,6 +20,26 @@ function moreau_pinball(r, tau, mu)
     1//2 * inv(mu) * abs2(r)
   end
 end
+
+"""
+    ald_majorizer_weight(r_anchor, tau, xi)
+
+Curvature `w` of the quadratic majorizer of the Moreau-smoothed pinball loss at
+the anchor residual.
+
+`a = 2τ - 1`
+`c = aξ/2`
+`Mξ(r) = (a/2) r + H(r - c) + const`,
+
+where `H` is a Huber function with threshold `ξ/2`.
+Thus, `H(s) ≤ H(sₜ) + (w/2)(s² - sₜ²)` with `w = min(1/ξ, 1/(2|sₜ|))`
+This is tight at `sₜ = rₜ - c`.
+"""
+@inline function ald_majorizer_weight(r_anchor, tau, xi)
+  s = r_anchor - (2tau - 1) * xi / 2
+  # s == 0 gives min(1/ξ, Inf) = 1/ξ
+  return min(inv(xi), inv(2 * abs(s)))
+end
 #
 # MOREAU REGULARIZATION
 #
@@ -49,27 +69,31 @@ end
 #
 # PER-PAIR KERNELS (smoothed ALD)
 #
-# The generic surrogate evaluation and MM updates in VertexGLM.jl call these.
-#
 """
-Majorizer of the Moreau-smoothed pinball loss at the anchor: with uₜ = prox(rₜ) evaluated at
-the anchor residual rₜ = y - μₜ, use pinball(uₜ) + (r - uₜ)²/(2ξ) ≥ envelope(r).
+Majorizer of the Moreau-smoothed pinball loss at the anchor residual `rₜ = y - μₜ`:
+`Mξ(rₜ) + (a/2)(r - rₜ) + (w/2)((r - c)² - (rₜ - c)²)`; see `ald_majorizer_weight`.
 """
 function surrogate_logf(family::ALD, link, y, eta, mu_anchor, phi, xi)
   tau = family.τ
-  ut = prox_pinball(y - mu_anchor, tau, xi)
+  a = 2tau - 1
+  c = a * xi / 2
+  rt = y - mu_anchor
+  w = ald_majorizer_weight(rt, tau, xi)
   r = y - meanfun(link, eta)
-  logf = -phi*(pinball(ut, tau) + 1//2*inv(xi)*abs2(r - ut))
-  return logf + log(tau * (1 - tau)) + log(phi)
+  M = moreau_pinball(rt, tau, xi) + a / 2 * (r - rt) + w / 2 * (abs2(r - c) - abs2(rt - c))
+  return -phi * M + log(tau * (1 - tau)) + log(phi)
 end
 
 function irls_pair(family::ALD, link, y, eta, mu, zweight, xi)
-  # Evaluate prox of pinball function
-  u = prox_pinball(y - mu, family.τ, xi)
-  # Setup IRWLS structure
+  tau = family.τ
+  a = 2tau - 1
+  c = a * xi / 2
+  w = ald_majorizer_weight(y - mu, tau, xi)
   dμdη = meanderiv(link, eta) # = 1.0
-  r = (y - u - mu) / dμdη
-  d = zweight * dμdη / xi
+  # The majorizer is minimized at y - μ = c - a/(2w).
+  # The working residual is the distance to it.
+  r = (y - mu - c + a / (2w)) / dμdη
+  d = zweight * dμdη * w
   return d, r
 end
 
@@ -106,224 +130,77 @@ function local_deviance(::ALD, v::VertexGLM, triobs::Vector{TriangleObs}, worksp
   return n_j, loss
 end
 
-function fitqreg(::Type{VertexGLM}, yfull, Xfull, Sfull, tri;
-    XN = zeros(eltype(Xfull), size(Xfull, 1), 0),
-    maxiter::Int = 100,
-    backtrack::Int = 5,
-    tol::Real = 1e-3,
-    rho::Real = 1.0,
-    quantile::Real = 0.5,
-    smooth_max::Real = 10.0,
-    smooth_min::Real = 0.1,
-    smooth_itr::Real = 20,
-    nchunks::Int = Threads.nthreads(),
-    verbose::Bool = false,
-    kwargs...
-    # intercept = all(isequal(1), view(Xfull, :, 1)),
-  )
-  # Initialize
-  tau = quantile
-  family, link = ALD(tau), IdentityLink() # need to propagate tau!
-  VT = infer_vertex_type(VertexGLM, family, link)
-  model = create_model(VT, yfull, Xfull, Sfull, tri; XN, nchunks, family, link, kwargs...)
-  initialize!(model)
+check_family_link(::ALD, link) = link isa IdentityLink ||
+  throw(ArgumentError("The ALD family supports only the identity link; got $(link)."))
 
-  opt = (;
-    rho, backtrack, verbose, nchunks,
-    smooth_max, smooth_min, smooth_itr # unique to QREG
-  )
-  _fitqreg_loop_(model, maxiter, tol, opt, true)
+"""
+Seed the scale σ̂ from the exact pinball loss at the current coefficients, then start the
+smoothing schedule at `smooth_max * σ̂`.
+"""
+function init_smoothing!(model::SpatialVertexModel{<:VertexGLM{<:ALD}}, opt)
+  xi = model.caches.xi
+  xi[] = 0.0                                   # Moreau envelope at ξ = 0 is the pinball loss
+  update_caches!(model; nchunks = opt.nchunks)
+  update_dispersion!(model, opt, opt.nchunks)  # σ̂ = Σ z ρ_τ(r) / Σ z
+  xi[] = opt.smooth_max * user_dispersion(first(model.vertex))
+  return nothing
 end
 
 """
-Smoothing level after `iter` completed iterations: geometric decay from `smooth_max`
-to `smooth_min` over `smooth_itr` iterations, then constant.
+Set ξ = level(iter) * σ̂. Returns `true` if ξ changed. At the floor ξ only follows σ̂ when it
+has drifted by more than `smooth_rtol`, so the loop can converge at a fixed objective.
+"""
+function update_smoothing!(model::SpatialVertexModel{<:VertexGLM{<:ALD}}, opt, iter)
+  xi = model.caches.xi
+  level = smoothing_schedule(iter, opt.smooth_max, opt.smooth_min, opt.smooth_itr)
+  xi_next = level * user_dispersion(first(model.vertex))
+  at_floor = iter >= opt.smooth_itr
+  if at_floor && abs(xi_next - xi[]) <= opt.smooth_rtol * xi[]
+    return false
+  end
+  xi[] = xi_next
+  return true
+end
+
+# Exact (unsmoothed pinball) negative log-likelihood
+report_negloglik(model::SpatialVertexModel{<:VertexGLM{<:ALD}}, nchunks) = eval_negloglik(model; nchunks)
+
+"""
+    fitqreg(VertexGLM, y, X, S, tri; quantile = 0.5, kwargs...)
+
+Quantile regression: `fitmodel` with `family = ALD(quantile)` and the identity link.
+"""
+function fitqreg(::Type{VertexGLM}, yfull, Xfull, Sfull, tri;
+    quantile::Real = 0.5,
+    kwargs...
+  )
+  #
+  fitmodel(VertexGLM, yfull, Xfull, Sfull, tri;
+    family = ALD(quantile),
+    link = IdentityLink(),
+    kwargs...
+  )
+end
+
+"""
+Smoothing level after `iter` completed iterations: geometric decay from
+`smooth_max` to `smooth_min` over `smooth_itr` iterations, then constant.
 """
 function smoothing_schedule(iter, smooth_max, smooth_min, smooth_itr)
   iter >= smooth_itr && return Float64(smooth_min)
   return Float64(smooth_max * (smooth_min / smooth_max) ^ (iter / smooth_itr))
 end
-
-function _fitqreg_loop_(model::SpatialVertexModel{V}, maxiter, tol, opt, needs_transform) where V <: VertexGLM
-  # unpacking + convenient definitions
-  rho, verbose, nchunks = opt.rho, opt.verbose, opt.nchunks
-  smooth_max, smooth_min, smooth_itr = opt.smooth_max, opt.smooth_min, opt.smooth_itr
-  xi = model.caches.xi # per-model smoothing level; objective and surrogate both use xi[]
-  f = model
-
-  # The objective is the Moreau-smoothed likelihood at the current level xi[].
-  # Within an iteration xi[] is fixed, so each MM step must decrease that objective.
-  # Between iterations xi[] may decrease, which changes the objective itself; we then
-  # re-evaluate it to obtain a new baseline. Convergence is only declared at xi[] = smooth_min.
-  xi[] = smooth_max
-  update_caches!(model; nchunks)
-
-  # Main loop
-  nlogl = f(rho; nchunks)
-  nlogl_prev = zero(nlogl)
-  iter = 0
-  converged = false
-
-  while iter < maxiter && !converged
-    iter += 1
-
-    # Visit each vertex once to update local regression coefficients
-    update_coefficients!(model, opt, nchunks)
-
-    # Re-anchor, then update shared coefficients with every βⱼ fixed
-    if has_shared(model)
-      update_caches!(model; nchunks)
-      update_shared_coefficients!(model, opt, nchunks)
-    end
-
-    # Visit each vertex once to update auxiliary parameters
-    update_caches!(model; nchunks)
-    update_dispersion!(model, opt, nchunks)
-
-    # Synchronize algorithm state and evaluate current model at the same xi[]
-    update_caches!(model; nchunks)
-    nlogl_prev = nlogl
-    nlogl = f(rho; nchunks)
-    verbose && @show iter, xi[], nlogl, nlogl_prev - nlogl
-    @assert is_approx_decrease(nlogl, nlogl_prev, sqrt(eps()))
-    converged = abs(nlogl - nlogl_prev) <= (1 + abs(nlogl_prev)) * tol
-
-    # Anneal: a new smoothing level defines a new objective, so re-baseline
-    xi_next = smoothing_schedule(iter, smooth_max, smooth_min, smooth_itr)
-    if xi_next != xi[]
-      xi[] = xi_next
-      update_caches!(model; nchunks)
-      nlogl = f(rho; nchunks)
-      converged = false
-    end
-  end
-
-  # Report the exact (unsmoothed pinball) negative log-likelihood, without penalty.
-  nlogl = eval_negloglik(model; nchunks)
-
-  # Reflect updated state in model
-  model = Accessors.@set model.state =
-    FittedState(true, false, rho)
-
-  return iter, model, nlogl
-end
 #
 # CROSS VALIDATION
 #
-function cv(::Type{VertexGLM{AsymmetricLaplace}}, yfull, Xfull, Sfull, tri;
-    XN = zeros(eltype(Xfull), size(Xfull, 1), 0),
-    train_prop::Real = 0.8,
-    nfolds::Int = 5,
-    grid_rho::AbstractVector=[1e-6, 1e-3, 1.0],
-    maxiter::Int = 100,
-    backtrack::Int = 5,
-    tol::Real = 1e-3,
-    nchunks::Int = Threads.nthreads(),
-    verbose::Bool = false,
-    penalty::P = L2Squared(),
+function cv(::Type{VertexGLM{ALD}}, yfull, Xfull, Sfull, tri;
     quantile::Real = 0.5,
-    smooth_max::Real = 10.0,
-    smooth_min::Real = 0.1,
-    smooth_itr::Real = 20,
     kwargs...
-    # intercept = all(isequal(1), view(Xfull, :, 1)),
-  ) where {P <: AbstractPenalty}
-  # Setup QREG-specific information
-  tau = quantile
-  family, link = ALD(tau), IdentityLink() # propagate tau
-
-  # Build the mesh once; it is shared by every fold
-  mesh = VertexMesh(tri)
-  check_design(Xfull, XN)
-
-  # Shuffle data, then split data into CV subset and test subset.
-  n = length(yfull)
-  idx_shuffle = shuffleobs(1:n)
-  aa, bb = splitobs(n; at = train_prop)
-  idx_cv, idx_tes = getobs(idx_shuffle, aa), getobs(idx_shuffle, bb)
-
-  # Buffers to help us materialize data.
-  dst, src = cv_buffers(yfull, Xfull, XN, Sfull, idx_cv, idx_tes, nfolds)
-
-  # Setup before any CV or model fitting takes place
-  itr = grid_rho
-  nvals = length(itr)
-  nvar = size(Xfull, 2)
-  VT = infer_vertex_type(VertexGLM, family, link)
-  PT = create_component(family, link, 0.0, 1.0) |> typeof
-  buffers = (Vector{PT}(undef, 3), zeros(3))
-
-  score_tra = zeros(nvals, nfolds)
-  score_val = zeros(nvals, nfolds)
-  score_tes = zeros(nvals, nfolds)
-
-  niter_tra = zeros(Int, nvals, nfolds)
-  nlogl_tra = zeros(nvals, nfolds)
-
-  times_fit = zeros(nvals, nfolds)
-  times_tra = zeros(nvals, nfolds)
-  times_val = zeros(nvals, nfolds)
-  times_tes = zeros(nvals, nfolds)
-
-  result1 = (score_tra, score_val, score_tes)
-  result2 = (times_tra, times_val, times_tes)
-
-  for (k, (idx_tra, idx_val)) in enumerate(kfolds(idx_cv; k=nfolds))
-    # iterator specifying each of the three subsets
-    sub = (idx_tra, idx_val, idx_tes)
-
-    # retrieve training data
-    y_tra, X_tra, XN_tra, S_tra = materialize_data!(dst, src, idx_tra)
-
-    # Initialize model with training data
-    triobs = create_triobs_set(y_tra, X_tra, S_tra, mesh; XN = XN_tra, nchunks)
-    vertex = create_vertex_set(VT, mesh, triobs, nvar; family, link, kwargs...)
-    caches = build_caches(triobs, vertex, penalty, nvar, nchunks)
-    model = SpatialVertexModel(mesh, triobs, vertex, penalty, caches)
-
-    # Cross validate on penalty strength, rho
-    for (i, rho) in enumerate(itr)
-      verbose && println("Fold $(k), rho = $(round(rho, sigdigits=4))")
-      # fit model with target hyperparameter + other fixed parameters
-      opt = (; rho, backtrack, verbose=false, nchunks,
-        smooth_max, smooth_min, smooth_itr # unique to QREG
-      )
-      fitstats = @timed _fitqreg_loop_(model, maxiter, tol, opt, false)
-
-      # record model fit information
-      niter_tra[i,k] = fitstats.value[1]
-      nlogl_tra[i,k] = fitstats.value[3]
-      times_fit[i,k] = fitstats.time
-
-      # score model on different subsets
-      for (idx, arr1, arr2) in zip(sub, result1, result2)
-        y, X, XN_, S = materialize_data!(dst, src, idx)
-        predstats = @timed eval_negloglik(model, y, X, S; XN = XN_, nchunks)
-        arr1[i,k] = predstats.value
-        arr2[i,k] = predstats.time
-      end
-    end
-  end
-
-  # assemble results
-  cv_scores = mean(score_val, dims=2) |> vec
-  idx = argmin(cv_scores)
-
-  best_rho = grid_rho[idx]
-  results = (;
-    # cross validation settings
-    idx_cv, idx_tes, nfolds, train_prop,
-    # cross validation results
-    score_tra, score_val, score_tes,
-    times_fit, niter_tra, nlogl_tra,
-    times_tra, times_val, times_tes,
-    cv_scores,
-    # optimal hyperparameter(s)
-    grid_rho,
-    best_score = cv_scores,
-    best_rho,
-    best_rho_index = idx,
   )
-
-  return results
+  #
+  cv(VertexGLM, yfull, Xfull, Sfull, tri;
+    family = ALD(quantile),
+    link = IdentityLink(),
+    kwargs...
+  )
 end

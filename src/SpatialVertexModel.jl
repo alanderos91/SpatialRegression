@@ -1,6 +1,6 @@
 struct FittedState
   is_fitted::Bool
-  is_transformed::Bool
+  converged::Bool
   rho::Float64
 end
 
@@ -21,6 +21,11 @@ function SpatialVertexModel(mesh, triobs, vertex, penalty, caches)
   return SpatialVertexModel(mesh, triobs, vertex, zeros(q), zeros(q), penalty, caches, state)
 end
 
+check_family_link(family, link) = nothing
+init_smoothing!(model::SpatialVertexModel, opt) = nothing
+update_smoothing!(model::SpatialVertexModel, opt, iter) = false
+report_negloglik(model::SpatialVertexModel, nchunks) =
+  eval_loss(model.triobs, model.vertex, model.caches; nchunks)  
 nvar_shared(model::SpatialVertexModel) = length(model.beta_N)
 has_shared(model::SpatialVertexModel) = !isempty(model.beta_N)
 
@@ -125,6 +130,13 @@ function initialize!(model::SpatialVertexModel)
   set_param_shared_coeff!(model, beta_N)  # also refreshes offsets
   set_param_vertex_coeff!(model, repeat(beta, 1, nvertices(model)))
   _set_phi!(model, 1.0)
+  # Seed φ from the starting fit
+  if needs_dispersion(model)
+    nchunks = length(model.caches.workspace)
+    model.caches.xi[] = 0.0
+    update_caches!(model; nchunks)
+    update_dispersion!(model, (;), nchunks)
+  end
   return model
 end
 #
