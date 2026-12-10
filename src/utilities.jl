@@ -51,13 +51,13 @@ end
 # BLAS TOOLS
 #
 macro safe_blas(code_block, options...)
-  if isempty(options)
-    nchunks = Threads.nthreads()
-  else
-    for option in options
-      if Meta.isexpr(option, :(=)) && isequal(option.args[1], :nchunks)
-        nchunks = option.args[2]
-      end
+  # This should evaluate at run time and therefore
+  # guard against an unassigned variable.
+  nchunks = :(Threads.nthreads())
+  # This checks if the caller provided a different value.
+  for option in options
+    if Meta.isexpr(option, :(=)) && option.args[1] === :nchunks
+      nchunks = option.args[2]
     end
   end
   expr = quote
@@ -101,6 +101,7 @@ function linesearch!(f, βₙ₊₁, βₙ, Δ, backtrack)
     else
       @warn("Backtracking failed after $(step) attempts!")
       @. βₙ₊₁ = βₙ
+      t = zero(t)
       break
     end
   end
