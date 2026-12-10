@@ -158,7 +158,7 @@ function _eval_loss_surrogate_(etafun::F, v::VertexGLM, triobs::Vector{TriangleO
       logfⱼ = surrogate_logf(family, link, T.y[i], eta, v.mu[idx], phi, xi)
 
       # Evaluate terms dependent on the anchor point
-      zweight = stable_convex_weight(t, alpha, logf)
+      zweight = stable_convex_weight(t, alpha, logf, pivot(alpha, logf))
       logl += surrogate_term(zweight, alpha[t], logfⱼ)
     end
   end
@@ -282,7 +282,7 @@ function mm_update_coef!(penalty::AbstractPenalty, g::CoefficientSurrogate, v::V
       x = view(X, i, :)
       alpha = @get_triple A i
       logf = @get_triple F i
-      zweight = stable_convex_weight(t, alpha, logf)
+      zweight = stable_convex_weight(t, alpha, logf, pivot(alpha, logf))
       d[idx], r[idx] = irls_pair(family, link, y[i], η[idx], μ[idx], zweight, xi)
       if iszero(zweight)
           d[idx] = one(zweight)
@@ -325,7 +325,7 @@ function accumulate_shared_derivs!(∇, H, v::VertexGLM, triobs::Vector{Triangle
     for (i, idx) in zip(eachobsindex(T), idxrange)
       alpha = @get_triple T.A i
       logf = @get_triple F i
-      zweight = stable_convex_weight(t, alpha, logf)
+      zweight = stable_convex_weight(t, alpha, logf, pivot(alpha, logf))
       iszero(zweight) && continue
       d, r = irls_pair(family, link, T.y[i], v.eta[idx], v.mu[idx], zweight, xi)
       XN = view(T.XN, i, :)
@@ -354,7 +354,7 @@ function local_deviance(::Normal, v::VertexGLM, triobs::Vector{TriangleObs}, wor
     for (i, idx) in zip(eachobsindex(T), idxrange)
       alpha = @get_triple A i
       logf = @get_triple F i
-      zweight = stable_convex_weight(t, alpha, logf)
+      zweight = stable_convex_weight(t, alpha, logf, pivot(alpha, logf))
       rss += zweight * deviance(v.family, y[i], mu[idx])
       n_j += zweight
     end
@@ -607,8 +607,7 @@ function coefficients(m::SpatialVertexModel, s; kwargs...)
   V = [mesh.loc[t][r] for r in 1:2, t in (j, k, l)]
   vertex = (m.vertex[j], m.vertex[k], m.vertex[l])
   alpha = barycentric(s, V)
-  clamp!(alpha, 1e-12, 1.0)
-  alpha .= alpha / sum(alpha)
+  clamp_barycentric!(alpha)
   return alpha[1] * vertex[1].beta +
     alpha[2] * vertex[2].beta +
     alpha[3] * vertex[3].beta
@@ -622,8 +621,7 @@ function assemble_mixture(x, s, m::SpatialVertexModel; XN = zeros(0))
     j, k, l = locate(mesh, s)
     vertex = (m.vertex[j], m.vertex[k], m.vertex[l])
     alpha = barycentric(s, [mesh.loc[t][r] for r in 1:2, t in (j, k, l)])
-    clamp!(alpha, 1e-12, 1.0)
-    alpha .= alpha / sum(alpha)
+    clamp_barycentric!(alpha)
     return MixtureModel(
       [create_component(v.family, v.link, dot(x, v.beta) + offset, user_dispersion(v)) for v in vertex],
       alpha
@@ -634,6 +632,7 @@ end
 function assemble_mixture(family, link, x, s, B, Φ, mesh::VertexMesh; offset = 0.0)
     vertex_index = locate(mesh, s)
     alpha = barycentric(s, [mesh.loc[t][r] for r in 1:2, t in vertex_index])
+    clamp_barycentric!(alpha)
     return @views MixtureModel(
       [create_component(family, link, dot(x, B[:,idx]) + offset, Φ[idx]) for idx in vertex_index],
       alpha
@@ -647,8 +646,7 @@ function _assemble_mixture_(x, s, m::SpatialVertexModel, buffers, offset = 0.0)
   j, k, l = locate(mesh, s)
   vertex = (m.vertex[j], m.vertex[k], m.vertex[l])
   barycentric!(alpha, s, [mesh.loc[t][r] for r in 1:2, t in (j, k, l)])
-  clamp!(alpha, 1e-12, 1.0)
-  alpha .= alpha / sum(alpha)
+  clamp_barycentric!(alpha)
   for (i, v) in enumerate(vertex)
     prob[i] = create_component(v.family, v.link, dot(x, v.beta) + offset, user_dispersion(v))
   end
@@ -685,8 +683,7 @@ function average_response(m::SpatialVertexModel, s, X, XN; yhat = zeros(size(X, 
   V = [mesh.loc[t][r] for r in 1:2, t in (j, k, l)]
   vertex = (m.vertex[j], m.vertex[k], m.vertex[l])
   alpha = barycentric(s, V)
-  clamp!(alpha, 1e-12, 1.0)
-  alpha .= alpha / sum(alpha)
+  clamp_barycentric!(alpha)
   mul!(offset, XN, m.beta_N)
   mu = zeros(3)
   for (i, v) in enumerate(vertex)
@@ -754,7 +751,7 @@ end
 function __mm_update_mode__(::Type{Normal{T}}, alpha, mu, logf) where T <: Real
   num = den = zero(first(mu))
   for k in 1:3
-    weight = stable_convex_weight(k, alpha, logf)
+    weight = stable_convex_weight(k, alpha, logf, pivot(alpha, logf))
     num += weight * mu[k]
     den += weight # should be 1?
   end

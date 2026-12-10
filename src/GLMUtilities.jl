@@ -379,6 +379,7 @@ function weighted_sumexp(alpha, logf, m = argmax(logf))
   logf_m = logf[m]
   s = zero(eltype(logf))
   for (a_k, logf_k) in zip(alpha, logf)
+    iszero(a_k) && continue # 0 * exp(Δ) is NaN when Δ overflows
     s += a_k * exp(logf_k - logf_m)
   end
   return s, logf_m
@@ -390,6 +391,7 @@ function weighted_logsumexp(alpha, logf, m = argmax(logf))
 end
 
 function stable_convex_weight(k::Integer, alpha, logf, m = argmax(logf))
+  iszero(alpha[k]) && return zero(float(eltype(logf)))
   s, logf_m = weighted_sumexp(alpha, logf, m)
   return alpha[k]*exp(logf[k] - logf_m) / s
 end

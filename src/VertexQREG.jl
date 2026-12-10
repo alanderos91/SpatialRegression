@@ -97,7 +97,7 @@ function local_deviance(::ALD, v::VertexGLM, triobs::Vector{TriangleObs}, worksp
     for (i, idx) in zip(eachobsindex(T), idxrange)
       alpha = @get_triple A i
       logf = @get_triple F i
-      zweight = stable_convex_weight(t, alpha, logf)
+      zweight = stable_convex_weight(t, alpha, logf, pivot(alpha, logf))
       loss += zweight * moreau_pinball(y[i] - mu[idx], tau, xi)
       n_j += zweight
     end

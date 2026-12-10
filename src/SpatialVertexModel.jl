@@ -203,13 +203,7 @@ function eval_loss(triobs::Vector{TriangleObs}, ::Vector{<:AbstractVertexModel},
     for i in eachobsindex(T)
       alpha = @get_triple T.A i
       logf = @get_triple F i
-      if any(<(0), alpha)
-        display(T)
-        display(alpha)
-        display(T.S[:, i])
-        throw(DomainError("Negative barycentric weights"))
-      end
-      tmp = weighted_logsumexp(alpha, logf)
+      tmp = weighted_logsumexp(alpha, logf, pivot(alpha, logf))
       c += tmp
     end
     c
@@ -262,7 +256,7 @@ function eval_negloglik(model::SpatialVertexModel; nchunks::Int = Threads.nthrea
         vertex_logpdf(model, vk, T.y[i], x, offset),
         vertex_logpdf(model, vl, T.y[i], x, offset),
       )
-      c += weighted_logsumexp(alpha, logf)
+      c += weighted_logsumexp(alpha, logf, pivot(alpha, logf))
     end
     c
   end
@@ -303,11 +297,12 @@ function eval_negloglik(model::SpatialVertexModel, y, X, S;
       end
       # Solve for barycentric coordinates
       barycentric!(alpha, s, V)
+      clamp_barycentric!(alpha)
       # Evaluate log-likelihood terms in triangle
       for (m, t) in enumerate((j, k, l))
         logf[m] = vertex_logpdf(model, model.vertex[t], y[i], x, offset)
       end
-      c += weighted_logsumexp(alpha, logf)
+      c += weighted_logsumexp(alpha, logf, pivot(alpha, logf))
     end
     return c
   end

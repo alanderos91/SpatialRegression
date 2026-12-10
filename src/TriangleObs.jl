@@ -189,7 +189,7 @@ function create_triobs_set(y, X, S, mesh::VertexMesh;
     sort!(idx) # mitigate random access patterns as much as possible
     VT = [mesh.loc[ijk][r] for r in 1:2, ijk in triidx]
     ST = S[:, idx]
-    AT = barycentric(ST, VT)
+    AT = clamp_barycentric!(barycentric(ST, VT))
     triobs[i] = TriangleObs(triidx, idx, y[idx], X[idx, :], XN[idx, :], ST, AT, VT)
   end
   return triobs

@@ -47,6 +47,38 @@ function cartesian(A::AbstractMatrix, V)
   end
   return out
 end
+
+"""
+    clamp_barycentric!(A)
+
+Clamp barycentric weights to `[0, 1]` and apply unit normalization on columns.
+"""
+function clamp_barycentric!(A::AbstractVecOrMat)
+  for a in eachcol(A)
+    if any(x -> x < 0 || x > 1, a)
+      clamp!(a, 0, 1)
+      a ./= sum(a)
+    end
+  end
+  return A
+end
+
+"""
+    pivot(alpha, logf)
+
+Index of the largest `logf[k]` among components with `alpha[k] > 0`.
+Used with [`weighted_logsumexp`](@ref) and [`stable_convex_weight`](@ref) to
+prevent components with zero weight from dictating the scale.
+"""
+@inline function pivot(alpha, logf)
+  m, best = 0, typemin(eltype(logf))
+  for k in eachindex(alpha, logf)
+    if alpha[k] > 0 && (m == 0 || logf[k] > best)
+      m, best = k, logf[k]
+    end
+  end
+  return m
+end
 #
 # BLAS TOOLS
 #
