@@ -8,7 +8,7 @@ using DelaunayTriangulation
 using OhMyThreads: @localize, @tasks, @set, tmap, tforeach, ChannelLike
 using ChunkSplitters
 using MLUtils
-using Random: AbstractRNG, default_rng
+using Random: AbstractRNG, default_rng, randperm
 
 import Distributions
 import Accessors
@@ -62,5 +62,6 @@ include("penalty.jl")
 export L2Squared, L1Approx
 
 include("bootstrap.jl")
+include("plotting.jl")
 
 end
