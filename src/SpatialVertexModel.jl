@@ -157,11 +157,14 @@ function init_cache_logf(triobs)
   return Dict(triidx => zeros(3, length(t.y)) for (triidx, t) in TriangleObsIterator(triobs))
 end
 
+@inline cache_logf(family, link, y, eta, mu, phi, xi) = GLMUtilities.logpdf(y, mu, phi, eta, family, link)
+
 function update_cache_logf!(caches, v::AbstractVertexModel, triobs::Vector{TriangleObs})
   cache = caches.logf
   j, β, η, μ = v.index, v.beta, v.eta, v.mu
   family, link = v.family, v.link
   φ = v.dispersion
+  xi = caches.xi[] # smoothing level, matching the surrogate (ALD only)
   for (k, idxrange) in zip(v.triangles, v.part)
     T = triobs[k]
     triidx, y, X = T.triangle, T.y, T.X
@@ -172,8 +175,7 @@ function update_cache_logf!(caches, v::AbstractVertexModel, triobs::Vector{Trian
     ηₜ .+= view(v.offset, idxrange)   # η = Xβ + XN βN
     @inbounds for (i, idx) in zip(eachindex(logf, y), idxrange)
       μ[idx] = meanfun(link, η[idx])
-      logfᵢ = GLMUtilities.logpdf(y[i], μ[idx], φ, η[idx], family, link)
-      logf[i] = logfᵢ
+      logf[i] = cache_logf(family, link, y[i], η[idx], μ[idx], φ, xi)
     end
   end
 end
@@ -239,6 +241,36 @@ so it does not depend on caches or smoothing.
 end
 
 """
+Exact log-density of `y` under the mixture of the components at vertices
+`(j, k, l)` with barycentric weights `alpha`, a 3-tuple.
+"""
+@inline function mixture_logpdf(model::SpatialVertexModel, (j, k, l), alpha, y, x, offset)
+  V = model.vertex
+  logf = (
+    vertex_logpdf(model, V[j], y, x, offset),
+    vertex_logpdf(model, V[k], y, x, offset),
+    vertex_logpdf(model, V[l], y, x, offset),
+  )
+  return weighted_logsumexp(alpha, logf, pivot(alpha, logf))
+end
+
+"""
+    locate_barycentric!(alpha, V, mesh, s; kwargs...)
+
+Enclosing triangle of `s` and its clamped barycentric coordinates, written to `alpha`.
+`V` is a 2×3 buffer for the triangle's vertex locations; `kwargs` go to `locate`.
+"""
+@inline function locate_barycentric!(alpha, V, mesh, s; kwargs...)
+  j, k, l = locate(mesh, s; kwargs...)
+  for (col, t) in enumerate((j, k, l)), row in 1:2
+    V[row, col] = mesh.loc[t][row]
+  end
+  barycentric!(alpha, s, V)
+  clamp_barycentric!(alpha)
+  return j, k, l
+end
+
+"""
     eval_negloglik(model; nchunks)
 
 Exact negative log-likelihood of the training data stored in `model`.
@@ -257,18 +289,11 @@ function eval_negloglik(model::SpatialVertexModel; nchunks::Int = Threads.nthrea
       outputtype = Float64
     end
     local c = zero(Float64)
-    j, k, l = T.triangle
-    vj, vk, vl = model.vertex[j], model.vertex[k], model.vertex[l]
     for i in eachobsindex(T)
       x = view(T.X, i, :)
       offset = dot(view(T.XN, i, :), beta_N)
       alpha = @get_triple T.A i
-      logf = (
-        vertex_logpdf(model, vj, T.y[i], x, offset),
-        vertex_logpdf(model, vk, T.y[i], x, offset),
-        vertex_logpdf(model, vl, T.y[i], x, offset),
-      )
-      c += weighted_logsumexp(alpha, logf, pivot(alpha, logf))
+      c += mixture_logpdf(model, T.triangle, alpha, T.y[i], x, offset)
     end
     c
   end
@@ -296,25 +321,12 @@ function eval_negloglik(model::SpatialVertexModel, y, X, S;
     end
     local c = zero(Float64)
     local alpha = zeros(Float64, 3)
-    local logf = zeros(Float64, 3)
     local V = zeros(Float64, 2, 3)
     @views for i in idxset
-      s = S[:, i]
-      x = X[i, :]
+      tri = locate_barycentric!(alpha, V, mesh, S[:, i])
+      a = (alpha[1], alpha[2], alpha[3])
       offset = dot(XN[i, :], beta_N)
-      # Assemble matrix V containing vertices of enclosing triangle
-      j, k, l = locate(mesh, s)
-      for (col, t) in enumerate((j, k, l)), row in 1:2
-        V[row, col] = mesh.loc[t][row]
-      end
-      # Solve for barycentric coordinates
-      barycentric!(alpha, s, V)
-      clamp_barycentric!(alpha)
-      # Evaluate log-likelihood terms in triangle
-      for (m, t) in enumerate((j, k, l))
-        logf[m] = vertex_logpdf(model, model.vertex[t], y[i], x, offset)
-      end
-      c += weighted_logsumexp(alpha, logf, pivot(alpha, logf))
+      c += mixture_logpdf(model, tri, a, y[i], X[i, :], offset)
     end
     return c
   end

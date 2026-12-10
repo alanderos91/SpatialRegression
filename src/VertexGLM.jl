@@ -340,28 +340,30 @@ function local_deviance(::UnivariateDistribution, v::VertexGLM, triobs::Vector{T
   error("local_deviance() not implemented for the $(v.family) case.")
 end
 
-function local_deviance(::Normal, v::VertexGLM, triobs::Vector{TriangleObs}, workspace, caches)
-  # Setup local variables to match notation
+"""
+Vertex `v`'s contribution `(∑ zᵢⱼ, ∑ zᵢⱼ Dᵢⱼ)` to the dispersion update, with
+`Dᵢⱼ = pair_deviance(family, yᵢ, μᵢⱼ, ξ)` at the anchor. `update_dispersion!` reduces the
+sums across vertices as `a / b`.
+"""
+function local_deviance(family::Union{Normal,ALD}, v::VertexGLM, triobs::Vector{TriangleObs}, workspace, caches)
   mu = v.mu
-
-  itr = zip(eachtriobs(triobs, v), v.part)
-
-  # Fix β, update φ
-  n_j = rss = zero(eltype(v.beta))
-  for ((triidx, T), idxrange) in itr
+  xi = caches.xi[]
+  n_j = dev = zero(eltype(v.beta))
+  for ((triidx, T), idxrange) in zip(eachtriobs(triobs, v), v.part)
     y, A, t = T.y, T.A, get_triangle_vertices(T, v.index)
     F = caches.logf[triidx]
     for (i, idx) in zip(eachobsindex(T), idxrange)
       alpha = @get_triple A i
       logf = @get_triple F i
       zweight = stable_convex_weight(t, alpha, logf, pivot(alpha, logf))
-      rss += zweight * deviance(v.family, y[i], mu[idx])
+      dev += zweight * pair_deviance(family, y[i], mu[idx], xi)
       n_j += zweight
     end
   end
-
-  return n_j, rss
+  return n_j, dev
 end
+
+@inline pair_deviance(family::Normal, y, mu, xi) = deviance(family, y, mu)
 
 """
     fitmodel(VertexGLM, y, X, S, tri; family, link, lambda, kwargs...)
@@ -631,52 +633,36 @@ Retrieve the interpolated coefficient estimate `β(s)`. All `kwargs`
 are passed to `locate()` for identifying the enclosing triangle.
 """
 function coefficients(m::SpatialVertexModel, s; kwargs...)
-  mesh = m.mesh
-  j, k, l = locate(mesh, s; kwargs...)
-  V = [mesh.loc[t][r] for r in 1:2, t in (j, k, l)]
-  vertex = (m.vertex[j], m.vertex[k], m.vertex[l])
-  alpha = barycentric(s, V)
-  clamp_barycentric!(alpha)
-  return alpha[1] * vertex[1].beta +
-    alpha[2] * vertex[2].beta +
-    alpha[3] * vertex[3].beta
+  alpha = zeros(3)
+  j, k, l = locate_barycentric!(alpha, zeros(2, 3), m.mesh, s; kwargs...)
+  return alpha[1] * m.vertex[j].beta +
+    alpha[2] * m.vertex[k].beta +
+    alpha[3] * m.vertex[l].beta
 end
 #
 # PREDICTION
 #
+"""
+    assemble_mixture(x, s, model; XN)
+
+The fitted three-component mixture at location `s` with covariates `x`, and `XN` for the
+shared coefficients if the model has any.
+"""
 function assemble_mixture(x, s, m::SpatialVertexModel; XN = zeros(0))
-    mesh = m.mesh
-    offset = dot(XN, m.beta_N)
-    j, k, l = locate(mesh, s)
-    vertex = (m.vertex[j], m.vertex[k], m.vertex[l])
-    alpha = barycentric(s, [mesh.loc[t][r] for r in 1:2, t in (j, k, l)])
-    clamp_barycentric!(alpha)
-    return MixtureModel(
-      [create_component(v.family, v.link, dot(x, v.beta) + offset, user_dispersion(v)) for v in vertex],
-      alpha
-    )
+  return _assemble_mixture_(x, s, m, mixture_buffers(m), dot(XN, m.beta_N))
 end
 
-# `offset` is the shared contribution x_Nᵀβ_N, if any
-function assemble_mixture(family, link, x, s, B, Φ, mesh::VertexMesh; offset = 0.0)
-    vertex_index = locate(mesh, s)
-    alpha = barycentric(s, [mesh.loc[t][r] for r in 1:2, t in vertex_index])
-    clamp_barycentric!(alpha)
-    return @views MixtureModel(
-      [create_component(family, link, dot(x, B[:,idx]) + offset, Φ[idx]) for idx in vertex_index],
-      alpha
-    )
+# Buffers for `_assemble_mixture_`: components, barycentric weights, vertex locations
+function mixture_buffers(m::SpatialVertexModel)
+  T = typeof(create_component(get_family(m), get_link(m), 0.0, 1.0))
+  return (Vector{T}(undef, 3), zeros(3), zeros(2, 3))
 end
 
-# `offset` is the shared contribution x_Nᵀβ_N, if any
+# `offset` is the shared contribution x_Nᵀβ_N, if any. The result aliases `buffers`.
 function _assemble_mixture_(x, s, m::SpatialVertexModel, buffers, offset = 0.0)
-  prob, alpha = buffers
-  mesh = m.mesh
-  j, k, l = locate(mesh, s)
-  vertex = (m.vertex[j], m.vertex[k], m.vertex[l])
-  barycentric!(alpha, s, [mesh.loc[t][r] for r in 1:2, t in (j, k, l)])
-  clamp_barycentric!(alpha)
-  for (i, v) in enumerate(vertex)
+  prob, alpha, V = buffers
+  for (i, t) in enumerate(locate_barycentric!(alpha, V, m.mesh, s))
+    v = m.vertex[t]
     prob[i] = create_component(v.family, v.link, dot(x, v.beta) + offset, user_dispersion(v))
   end
   return MixtureModel(prob, alpha)
@@ -684,9 +670,7 @@ end
 
 function predict(m::SpatialVertexModel, X, S; XN = zeros(eltype(X), size(X, 1), 0), kind = :mean)
   yhat = zeros(size(X, 1))
-  tmp = create_component(get_family(m), get_link(m), 0.0, 1.0)
-  T = typeof(tmp)
-  buffers = (Vector{T}(undef, 3), zeros(3))
+  buffers = mixture_buffers(m)
   predict!(yhat, m, X, S, buffers; XN, kind)
 end
 
@@ -707,12 +691,8 @@ function predict!(yhat, m::SpatialVertexModel, X, S, buffers; XN = zeros(eltype(
 end
 
 function average_response(m::SpatialVertexModel, s, X, XN; yhat = zeros(size(X, 1)), offset = zeros(size(X, 1)))
-  mesh = m.mesh
-  j, k, l = locate(mesh, s)
-  V = [mesh.loc[t][r] for r in 1:2, t in (j, k, l)]
-  vertex = (m.vertex[j], m.vertex[k], m.vertex[l])
-  alpha = barycentric(s, V)
-  clamp_barycentric!(alpha)
+    alpha = zeros(3)
+  vertex = map(t -> m.vertex[t], locate_barycentric!(alpha, zeros(2, 3), m.mesh, s))
   mul!(offset, XN, m.beta_N)
   mu = zeros(3)
   for (i, v) in enumerate(vertex)
@@ -728,9 +708,7 @@ end
 
 function pit_residuals(m::SpatialVertexModel, y, X, S; XN = zeros(eltype(X), size(X, 1), 0))
   res = zeros(size(X, 1))
-  tmp = create_component(get_family(m), get_link(m), 0.0, 1.0)
-  T = typeof(tmp)
-  buffers = (Vector{T}(undef, 3), zeros(3))
+  buffers = mixture_buffers(m)
   pit_residuals!(res, m, y, X, S, buffers; XN)
 end
 

@@ -43,32 +43,11 @@ end
 #
 # MOREAU REGULARIZATION
 #
-function update_cache_logf!(caches, v::VertexGLM{<:ALD}, triobs::Vector{TriangleObs})
-  cache = caches.logf
-  j, β, η, μ = v.index, v.beta, v.eta, v.mu
-  family, link = v.family, v.link
-  φ = v.dispersion
+@inline function cache_logf(family::ALD, link, y, eta, mu, phi, xi)
   τ = family.τ
-  xi = caches.xi[] # objective is smoothed at the current level, matching the surrogate
-  for (k, idxrange) in zip(v.triangles, v.part)
-    T = triobs[k]
-    triidx, y, X = T.triangle, T.y, T.X
-    t = get_triangle_vertices(T, j)
-    logf = view(cache[triidx], t, :)
-    ηₜ = view(η, idxrange)
-    mul!(ηₜ, X, β)                    # η = Xβ
-    ηₜ .+= view(v.offset, idxrange)   # η = Xβ + XN βN
-    @inbounds for (i, idx) in zip(eachindex(logf, y), idxrange)
-      μ[idx] = meanfun(link, η[idx])
-      # REPLACE PINBALL LOSS WITH MOREAU ENVELOPE
-      logfᵢ = log(τ * (1 - τ)) + log(φ) - moreau_pinball(y[i] - μ[idx], τ, xi)*φ
-      logf[i] = logfᵢ
-    end
-  end
+  return log(τ * (1 - τ)) + log(phi) - moreau_pinball(y - mu, τ, xi)*phi
 end
-#
-# PER-PAIR KERNELS (smoothed ALD)
-#
+
 """
 Majorizer of the Moreau-smoothed pinball loss at the anchor residual `rₜ = y - μₜ`:
 `Mξ(rₜ) + (a/2)(r - rₜ) + (w/2)((r - c)² - (rₜ - c)²)`; see `ald_majorizer_weight`.
@@ -97,38 +76,7 @@ function irls_pair(family::ALD, link, y, eta, mu, zweight, xi)
   return d, r
 end
 
-"""
-Contribution of vertex `v` to the dispersion update under the Moreau-smoothed objective.
-
-With coefficients fixed, the φ-dependent part of the surrogate is
-`∑ᵢⱼ zᵢⱼ [log φ - φ Mξ(yᵢ - μᵢⱼ)]`, where `Mξ` is the Moreau envelope of the pinball loss at
-the current smoothing level `caches.xi[]`. Its maximizer is `φ = ∑ zᵢⱼ / ∑ zᵢⱼ Mξ(rᵢⱼ)`;
-this returns the two sums for vertex `v`, which `update_dispersion!` reduces as `a / b`.
-"""
-function local_deviance(::ALD, v::VertexGLM, triobs::Vector{TriangleObs}, workspace, caches)
-  # Setup local variables to match notation
-  mu = v.mu
-  tau = v.family.τ
-  xi = caches.xi[]
-
-  itr = zip(eachtriobs(triobs, v), v.part)
-
-  # Fix β, update φ
-  n_j = loss = zero(eltype(v.beta))
-  for ((triidx, T), idxrange) in itr
-    y, A, t = T.y, T.A, get_triangle_vertices(T, v.index)
-    F = caches.logf[triidx]
-    for (i, idx) in zip(eachobsindex(T), idxrange)
-      alpha = @get_triple A i
-      logf = @get_triple F i
-      zweight = stable_convex_weight(t, alpha, logf, pivot(alpha, logf))
-      loss += zweight * moreau_pinball(y[i] - mu[idx], tau, xi)
-      n_j += zweight
-    end
-  end
-
-  return n_j, loss
-end
+@inline pair_deviance(family::ALD, y, mu, xi) = moreau_pinball(y - mu, family.τ, xi)
 
 check_family_link(::ALD, link) = link isa IdentityLink ||
   throw(ArgumentError("The ALD family supports only the identity link; got $(link)."))
