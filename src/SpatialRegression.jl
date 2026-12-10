@@ -8,6 +8,7 @@ using DelaunayTriangulation
 using OhMyThreads: @localize, @tasks, @set, tmap, tforeach, ChannelLike
 using ChunkSplitters
 using MLUtils
+using Random: AbstractRNG, default_rng
 
 import Distributions
 import Accessors

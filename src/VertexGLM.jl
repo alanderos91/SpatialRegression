@@ -463,10 +463,32 @@ end
 #
 # CROSS VALIDATION
 #
+"""
+    cv(VertexGLM, y, X, S, tri; grid_lambda, nfolds = 5, train_prop = 0.8, rng, kwargs...)
+
+Choose the penalty strength `lambda` from `grid_lambda` by `nfolds`-fold cross validation.
+The grid is evaluated, and returned, in descending order.
+
+A random `train_prop` share of the data is used for cross validation and the rest is held out
+as a test set; `rng` controls this split. Each subset is scored by its negative
+log-likelihood. Other keywords (`family`, `link`, `penalty`, `maxiter`, `tol`, ...) are used
+as in `fitmodel`.
+
+Returns a named tuple with
+- `grid_lambda`: the grid, sorted in descending order;
+- `score_tra`, `score_val`, `score_tes`: scores, one row per entry of the returned
+  `grid_lambda` and one column per fold;
+- `cv_scores`: mean validation score for each entry of the returned `grid_lambda`;
+- `best_lambda`, `best_lambda_index`, `best_score`: the minimizer of `cv_scores`;
+- `niter_tra`, `nlogl_tra`, `conv_tra`: iterations, training negative log-likelihood and
+  convergence flag of each fit;
+- `idx_cv`, `idx_tes`, and timings.
+"""
 function cv(::Type{VertexGLM}, yfull, Xfull, Sfull, tri;
     XN = zeros(eltype(Xfull), size(Xfull, 1), 0),
     train_prop::Real = 0.8,
     nfolds::Int = 5,
+    rng::AbstractRNG = default_rng(),
     grid_lambda::AbstractVector=[1e-6, 1e-3, 1.0],
     family::D = Normal(),
     link::L = IdentityLink(),
@@ -490,7 +512,7 @@ function cv(::Type{VertexGLM}, yfull, Xfull, Sfull, tri;
 
   # Shuffle data, then split data into CV subset and test subset.
   n = length(yfull)
-  idx_shuffle = shuffleobs(1:n)
+  idx_shuffle = shuffleobs(rng, 1:n)
   aa, bb = splitobs(n; at = train_prop)
   idx_cv, idx_tes = getobs(idx_shuffle, aa), getobs(idx_shuffle, bb)
 
@@ -498,7 +520,7 @@ function cv(::Type{VertexGLM}, yfull, Xfull, Sfull, tri;
   dst, src = cv_buffers(yfull, Xfull, XN, Sfull, idx_cv, idx_tes, nfolds)
 
   # Setup before any CV or model fitting takes place
-  itr = grid_lambda
+  itr = sort(grid_lambda; rev = true)
   nvals = length(itr)
   nvar = size(Xfull, 2)
   VT = infer_vertex_type(VertexGLM, family, link)
@@ -560,7 +582,7 @@ function cv(::Type{VertexGLM}, yfull, Xfull, Sfull, tri;
   cv_scores = mean(score_val, dims=2) |> vec
   idx = argmin(cv_scores)
 
-  best_lambda = grid_lambda[idx]
+  best_lambda = itr[idx]
   results = (;
     # cross validation settings
     idx_cv, idx_tes, nfolds, train_prop,
@@ -570,7 +592,7 @@ function cv(::Type{VertexGLM}, yfull, Xfull, Sfull, tri;
     times_tra, times_val, times_tes,
     cv_scores,
     # optimal hyperparameter(s)
-    grid_lambda,
+    grid_lambda = itr,
     best_score = cv_scores[idx],
     best_lambda,
     best_lambda_index = idx,
