@@ -244,7 +244,11 @@ function global_glm_coefficients(triobs::Vector{TriangleObs}, family, link;
         BLAS.syr!('U', d, xt, H)       # Fisher information (upper triangle)
       end
     end
-    ldiv!(Δ, cholesky!(Symmetric(H, :U)), ∇)
+    C = cholesky!(Symmetric(H, :U); check = false)
+    issuccess(C) || throw(ArgumentError(
+      "Could not fit the starting GLM: its information matrix is singular. " *
+      "Check X and XN for collinear columns, or, for Bernoulli, for separated data."))
+    ldiv!(Δ, C, ∇)
     t = linesearch!(f, theta_new, theta, Δ, backtrack)
     iszero(t) && break                  # no decrease along the scoring direction
     nll_new = f(theta_new)
@@ -337,7 +341,7 @@ function accumulate_shared_derivs!(∇, H, v::VertexGLM, triobs::Vector{Triangle
   return nothing
 end
 
-function local_deviance(::UnivariateDistribution, v::VertexGLM, triobs::Vector{TriangleObs}, workspace, caches)
+function local_deviance(::UnivariateDistribution, v::VertexGLM, triobs::Vector{TriangleObs}, caches)
   error("local_deviance() not implemented for the $(v.family) case.")
 end
 
@@ -346,7 +350,7 @@ Vertex `v`'s contribution `(∑ zᵢⱼ, ∑ zᵢⱼ Dᵢⱼ)` to the dispersion
 `Dᵢⱼ = pair_deviance(family, yᵢ, μᵢⱼ, ξ)` at the anchor. `update_dispersion!` reduces the
 sums across vertices as `a / b`.
 """
-function local_deviance(family::Union{Normal,ALD}, v::VertexGLM, triobs::Vector{TriangleObs}, workspace, caches)
+function local_deviance(family::Union{Normal,ALD}, v::VertexGLM, triobs::Vector{TriangleObs}, caches)
   mu = v.mu
   xi = caches.xi[]
   n_j = dev = zero(eltype(v.beta))
@@ -400,7 +404,6 @@ function fitmodel(::Type{VertexGLM}, yfull, Xfull, Sfull, tri;
   iter, model, nlogl = _fitmodel_loop_(model, maxiter, tol, opt)
   model.state.converged || @warn "The fit did not converge in $(maxiter) iterations." tol
   model.state.lsfailure > 0 && @warn "The line search failed $(model.state.lsfailure) times; those updates were skipped." backtrack
-  return iter, model, nlogl
   return iter, model, nlogl
 end
 

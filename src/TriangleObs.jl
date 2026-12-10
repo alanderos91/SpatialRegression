@@ -19,7 +19,7 @@ struct TriangleObs
   y::Vector{Float64}  # response local to triangle
   X::Matrix{Float64}  # spatial covariates local to triangle, stored in rows
   XN::Matrix{Float64} # non-spatial covariates local to triangle, stored in rows
-  S::Matrix{Float64}  # Cartesian coordiantes, stored in columns
+  S::Matrix{Float64}  # Cartesian coordinates, stored in columns
   A::Matrix{Float64}  # mixture weights as barycentric coordinates, stored in columns
   V::Matrix{Float64}  # vertices of triangle, stored in columns
 
@@ -246,19 +246,6 @@ function _assign_data_to_triangles(mesh::VertexMesh, S, nchunks)
   return nonempty_triangles, tri2idx
 end
 
-"""
-    get_triangle_vertices(Tobs::TriangleObs, index, vmod)
-
-Match `index` to one of `(j, k, l)` and retrieve the vertices `(vⱼ, vₖ, vₗ)`.
-
-Returns `pos` as one of `1`, `2`, or `3` along with a tuple of vertices.
-"""
-function get_triangle_vertices(Tobs::TriangleObs, index, vmod)
-  j, k, l = Tobs.triangle
-  pos = get_triangle_vertices(Tobs, index)
-  return pos, (vmod[j], vmod[k], vmod[l])
-end
-
 function get_triangle_vertices(Tobs::TriangleObs, index)
   j, k, l = Tobs.triangle
   if index == j
@@ -272,9 +259,6 @@ function get_triangle_vertices(Tobs::TriangleObs, index)
   end
   return pos
 end
-
-# check if triangle has vertex with index j as one of its vertices
-has_vertex(T::TriangleObs, j::Int) = j in T.triangle
 
 struct TriangleObsIterator{T}
   triobs::Vector{TriangleObs}

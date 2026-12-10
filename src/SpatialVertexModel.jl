@@ -50,31 +50,31 @@ function create_vertex_set(
   tri = mesh.tri
   id2vertex = mesh.id2loc
 
-  # This assumes triangles in tobs are labeled using OUR scheme, not the one in the triangulation.
+  # Incident triangles of each vertex, in increasing order.
+  # This assumes triangles in triobs are labeled using OUR scheme, not the one in the triangulation.
+  incident = [Int[] for _ in eachindex(mesh.ids)]
+  for (k, T) in enumerate(triobs), j in T.triangle
+    push!(incident[j], k)
+  end
+
   sumw, nw = 0.0, 0
   for (j, id) in enumerate(mesh.ids)
     # count the total number of samples incident with vertex j
-    nobs, part, triangles = 0, UnitRange{Int}[], Int[]
-    for k in eachindex(triobs)
-      if has_vertex(triobs[k], j)
-        n = length(triobs[k].y)
-        push!(part, (1+nobs):(nobs+n))
-        push!(triangles, k)
-        nobs += n
-      end
+    nobs, part, triangles = 0, UnitRange{Int}[], incident[j]
+    for k in triangles
+      n = length(triobs[k].y)
+      push!(part, (1+nobs):(nobs+n))
+      nobs += n
     end
 
-    # determine the number of incident vertices
-    neighbors = [id2vertex[u] for u in DelaunayTriangulation.iterated_neighbourhood(tri, id, 1)]
-    nneighbors = length(neighbors)
-
-    # initialize weights
-    weights = ones(nneighbors)
-    for (k, other) in enumerate(DelaunayTriangulation.iterated_neighbourhood(tri, id, 1))
-      weights[k] = 1 / DelaunayTriangulation.dist(get_point(tri, id), get_point(tri, other))
-      sumw += weights[k]
-      nw += 1
+    # neighbors and penalty weights from a single pass over the neighbourhood
+    nbhd = collect(DelaunayTriangulation.iterated_neighbourhood(tri, id, 1))
+    neighbors = [id2vertex[u] for u in nbhd]
+    weights = [1 / DelaunayTriangulation.dist(get_point(tri, id), get_point(tri, u)) for u in nbhd]
+    for w in weights
+      sumw += w
     end
+    nw += length(weights)
 
     push!(vertex,
       create_vertex(VT, j, part, triangles, neighbors, weights, nobs, nvar; kwargs...)
@@ -113,8 +113,8 @@ In particular `XN` must not contain an intercept when `X` does.
 function check_design(X, XN)
   size(XN, 1) == size(X, 1) || throw(DimensionMismatch("XN has $(size(XN, 1)) rows but X has $(size(X, 1))."))
   isempty(XN) && return nothing
-  M = hcat(X, XN)
-  if rank(Symmetric(M' * M)) < size(M, 2)
+  G = [X'X X'XN; XN'X XN'XN]
+  if rank(Symmetric(G)) < size(G, 2)
     throw(ArgumentError(
       "The joint design [X XN] is rank deficient; non-spatial coefficients are not identifiable. " *
       "Check that XN does not duplicate columns of X (e.g. an intercept)."
@@ -149,7 +149,7 @@ eachobsindex(triobs::TriangleObs) = eachindex(triobs.y)
 eachtriobs(triobs::Vector{TriangleObs}) = TriangleObsIterator(triobs)
 eachtriobs(triobs::Vector{TriangleObs}, v::AbstractVertexModel) = TriangleObsIterator(triobs, v.triangles)
 eachtriobs(model::SpatialVertexModel) = eachtriobs(model.triobs)
-eachtriobs(model::SpatialVertexModel, v::AbstractVertexModel) = eachtriobs(model.triobs, v.triangles)
+eachtriobs(model::SpatialVertexModel, v::AbstractVertexModel) = eachtriobs(model.triobs, v)
 
 eachvertex(model::SpatialVertexModel) = model.vertex
 #
@@ -430,7 +430,6 @@ end
 
 function update_dispersion!(model, opt, nchunks)
   add_tuple(x, y) = x .+ y
-  workspace = model.caches.workspace
   workitr = ChannelLike(eachvertex(model))
   a, b = @tasks for i in 1:nchunks
     @set begin
@@ -439,11 +438,10 @@ function update_dispersion!(model, opt, nchunks)
       init = (0.0, 0.0)
       outputtype = Tuple{Float64,Float64}
     end
-    local wrk = workspace[i]
     local a = 0.0
     local b = 0.0
     for v in workitr
-      aj, bj = local_deviance(v.family, v, model.triobs, wrk, model.caches)
+      aj, bj = local_deviance(v.family, v, model.triobs, model.caches)
       a += aj
       b += bj
     end
@@ -451,6 +449,8 @@ function update_dispersion!(model, opt, nchunks)
   end
 
   phi = a / b
+  isfinite(phi) && phi > 0 || throw(DomainError(phi,
+    "The dispersion update failed."))
   _set_phi!(model, phi)
 
   return nothing
