@@ -1,3 +1,31 @@
+"""
+Functions and methods for working with generalized linear models (GLMs).
+It provides:
+
+- A three-parameter `AsymmetricLaplace` with location `μ` denoting its 
+  `τ`-quantile. Its scale parameter `σ` is its dispersion parameter.
+  It subtypes `ContinuousUnivariateDistribution` from Distributions.jl.
+- `logpdf` used internally for evaluating log-likelihood contributions.
+  It assumes the inverse scale parameterization.
+- `pinball` for working with the `ALD` (`AsymmetricLaplace`) distribution.
+- `deviance`
+- `needs_dispersion`
+- `meanfun`
+- `linpred`
+- `dispfun`
+- `meanderiv`
+- `varfun`
+- `create_component` for building mixture distributions in the spatial
+  model. It assumes the scale parameterization.
+- Various functions for stable evaluation of MM weights in surrogate models.
+
+**Notation for dispersion**:
+
+- `σ²` (Normal), `σ` (ALD): scale parameter; assumed by `create_component`.
+- `phi`: *inverse* scale used internally in fitting, i.e. `1/σ²`
+  (Normal), `1/σ` (ALD). This differs from the GLM convention where φ
+  denotes σ².
+"""
 module GLMUtilities
 # Helper functions for working with GLMs.
 # Source: Hua's GLM implementation + GLM.jl; favors LogExpFunctions.jl when possible.
@@ -41,7 +69,7 @@ struct AsymmetricLaplace{T<:Real} <: ContinuousUnivariateDistribution
 end
 
 function AsymmetricLaplace(μ::T, σ::T, τ::T; check_args::Bool = true) where {T<:Real}
-  @check_args AsymmetricLaplace (σ, σ >= zero(σ)) (τ, 0 < τ < 1)
+  @check_args AsymmetricLaplace (σ, σ > zero(σ)) (τ, 0 < τ < 1)
   return AsymmetricLaplace{T}(μ, σ, τ)
 end
 
@@ -52,7 +80,6 @@ AsymmetricLaplace(τ::Real = 0.5) = AsymmetricLaplace(zero(τ), one(τ), τ; che
 const ALD = AsymmetricLaplace
 
 #### Conversions
-convert(::Type{AsymmetricLaplace{T}}, μ::S, σ::S, τ::S) where {T <: Real, S <: Real} = AsymmetricLaplace(T(μ), T(σ), T(τ))
 Base.convert(::Type{AsymmetricLaplace{T}}, d::AsymmetricLaplace) where {T<:Real} = AsymmetricLaplace{T}(T(d.μ), T(d.σ), T(d.τ))
 Base.convert(::Type{AsymmetricLaplace{T}}, d::AsymmetricLaplace{T}) where {T<:Real} = d
 
@@ -81,7 +108,7 @@ mean(d::AsymmetricLaplace) = d.μ + (1 - 2*d.τ) * inv(d.τ * (1 - d.τ)) * d.σ
 median(d::AsymmetricLaplace) = quantile(d, 0.5)
 mode(d::AsymmetricLaplace) = d.μ
 
-var(d::AsymmetricLaplace) = inv(d.τ^2 * (1-d.τ)^2) * (1 - 2*d.τ + 2*d.τ^2) * d.σ
+var(d::AsymmetricLaplace) = inv(d.τ^2 * (1-d.τ)^2) * (1 - 2*d.τ + 2*d.τ^2) * d.σ * d.σ
 std(d::AsymmetricLaplace) = sqrt(var(d))
 skewness(d::AsymmetricLaplace) = 2 * (1-2*d.τ) * (1-d.τ+d.τ^2) * inv(1-2*d.τ+2*d.τ^2)^(3/2)
 kurtosis(d::AsymmetricLaplace) = 6 * (d.τ^4 + (1-d.τ)^4) * inv(1-2*d.τ+2*d.τ^2)^2
@@ -122,6 +149,15 @@ function Distributions.logcdf(d::AsymmetricLaplace, x::Real)
   end
 end
 
+function Distributions.logccdf(d::ALD, x::Real)
+  r = (x-d.μ)/d.σ
+  if x < d.μ
+    log1mexp(log(d.τ) + (1-d.τ)*r)
+  else
+    log1p(-d.τ) - d.τ*r
+  end
+end
+
 function Distributions.mgf(d::AsymmetricLaplace, t::Real)
   μ, σ, τ, _t = promote(params(d)..., t)
   if (τ-1)/σ < _t < τ/σ
@@ -150,7 +186,7 @@ function logpdf(y, mu, phi, ::Normal, n = one(y))
     y == mu ? typemax(phi) : typemin(phi)
   end
 end
-logpdf(y, mu, phi, ::Bernoulli, n = one(y)) = isone(y) ? log(mu) : log(1-mu)
+logpdf(y, mu, phi, ::Bernoulli, n = one(y)) = isone(y) ? log(mu) : log1p(-mu)
 logpdf(y, mu, phi, ::Binomial, n = one(y)) = begin
   if isone(n)
     logpdf(y, mu, phi, Bernoulli(), n)
@@ -158,7 +194,7 @@ logpdf(y, mu, phi, ::Binomial, n = one(y)) = begin
     y * log(mu) + (n-y) * log(1-mu) + loggamma(n+1) - loggamma(y+1) - loggamma(n-y+1)
   end
 end
-logpdf(y, mu, phi, ::Poisson, n = one(y)) = y * log(mu) - mu - loggamma(y+1)
+logpdf(y, mu, phi, ::Poisson, n = one(y)) = xlogy(y, mu) - mu - loggamma(y+1)
 function logpdf(y, mu, phi, d::ALD, n = one(y))
   if isfinite(phi)
     τ = d.τ
@@ -192,13 +228,14 @@ export logpdf
 #
 deviance(::Normal, y, mu) = abs2(y - mu)
 deviance(::Bernoulli, y, mu) = -2 * (isone(y) ? log(mu) : log1p(-mu))
-deviance(::Binomial, y, mu) = begin
-  if y <= 1 # 0 <= y <= 1
-    deviance(Bernoulli(), y, mu)
-  else y > 1
-    2 * (y * (log(y) - log(mu)) + (1-y) * (log1p(-y) - log1p(-mu)))
-  end
-end
+deviance(::Binomial, y, mu) = deviance(Bernoulli(), y, mu)
+# deviance(::Binomial, y, mu) = begin
+#   if y <= 1 # 0 <= y <= 1
+#     deviance(Bernoulli(), y, mu)
+#   else # y > 1
+#     2 * (y * (log(y) - log(mu)) + (1-y) * (log1p(-y) - log1p(-mu)))
+#   end
+# end
 deviance(::Poisson, y, mu) = 2 * (xlogy(y, y / mu) - (y - mu))
 deviance(d::ALD, y, mu) = pinball(y - mu, d.τ)
 
@@ -265,7 +302,7 @@ export cancancel
 # INITIALIZATION
 #
 mustart(::Normal, y) = y
-mustart(::Bernoulli, y) = (y + oftype(y, 1/2)) / 2
+mustart(::Bernoulli, y) = (y + oftype(float(y), 1/2)) / 2
 mustart(::Binomial, y) = mustart(Bernoulli(), y)
 mustart(::Poisson, y) = begin
   fy = float(y)
@@ -277,22 +314,57 @@ export mustart
 #
 # MIXTURES
 #
-function create_component(::Normal, link, η, φ)
-  σ = sqrt(φ)
+"""
+    create_component(::Normal, link, η, disp)
+
+Create a Distributions.jl object `Normal(μ, σ)`, where `μ` follows from the
+choice of `link` function and `disp` is the dispersion parameter, `σ²`.
+"""
+function create_component(::Normal, link, η, disp)
+  σ = sqrt(disp)
   μ = meanfun(link, η)
   return Normal(μ, σ)
 end
 
-function create_component(::Binomial, link, η, φ)
+"""
+    create_component(::Binomial, link, η, disp)
+
+Create a Distributions.jl object `Bernoulli(p)`, where `p` follows from the
+choice of `link` function. `disp` is not used, and `n = 1` is assumed.
+"""
+function create_component(::Binomial, link, η, disp)
+  create_component(Bernoulli(), link, η, disp)
+end
+
+"""
+    create_component(::Bernoulli, link, η, disp)
+
+Create a Distributions.jl object `Bernoulli(p)`, where `p` follows from the
+choice of `link` function. `disp` is not used.
+"""
+function create_component(::Bernoulli, link, η, disp)
   return Bernoulli(meanfun(link, η))
 end
 
-function create_component(::Poisson, link, η, φ)
+"""
+    create_component(::Poisson, link, η, disp)
+
+Create a Distributions.jl object `Poisson(μ)`, where `μ` follows from the
+choice of `link` function. `disp` is not used.
+"""
+function create_component(::Poisson, link, η, disp)
   return Poisson(meanfun(link, η))
 end
 
-function create_component(d::ALD, link, η, φ)
-  return ALD(η, φ, d.τ)
+"""
+    create_component(d::ALD, link, η, disp)
+
+Create a Distributions.jl object `ALD(μ, σ, τ)`, where location `μ` follows 
+from the choice of `link` function and `disp` is the dispersion parameter, `σ`.
+Here the `τ`-quantile is determined by the value stored in `d`.
+"""
+function create_component(d::ALD, link, η, disp)
+  return ALD(meanfun(link, η), disp, d.τ)
 end
 
 export create_component
@@ -317,8 +389,8 @@ function weighted_logsumexp(alpha, logf, m = argmax(logf))
   return log(s) + logf_m
 end
 
-function stable_convex_weight(k::Integer, alpha, logf)
-  s, logf_m = weighted_sumexp(alpha, logf)
+function stable_convex_weight(k::Integer, alpha, logf, m = argmax(logf))
+  s, logf_m = weighted_sumexp(alpha, logf, m)
   return alpha[k]*exp(logf[k] - logf_m) / s
 end
 
