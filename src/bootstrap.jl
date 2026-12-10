@@ -119,7 +119,7 @@ function bootstrap_replicate(model, y_b, X, S, XN, tri, rng, cv_options, options
     undersmooth * param_lambda(model)
   end
   # fit the model; `fitmodel` covers ALD as well
-  niter, model_b, nlogl = fitmodel(VertexGLM, y_b, X, S, tri;
+  return fitmodel(VertexGLM, y_b, X, S, tri;
     options..., XN, family, link, penalty, lambda = lambda_b,
   )
   return (; model = model_b, niter, nlogl,)

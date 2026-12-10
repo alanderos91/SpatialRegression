@@ -371,12 +371,19 @@ end
 @inline pair_deviance(family::Normal, y, mu, xi) = deviance(family, y, mu)
 
 """
-    fitmodel(VertexGLM, y, X, S, tri; family, link, lambda, kwargs...)
+    fitmodel(VertexGLM, y, X, S, tri; family, link, lambda, XN, penalty, maxiter, tol, kwargs...)
 
-Fit a spatial mixture of GLMs. Returns `(iter, model, nlogl)`.
+Fit a spatial mixture of GLMs to responses `y` with spatial covariates `X` (n × p) at
+locations `S` (2 × n) over the triangulation `tri`. Covariates in `XN` (n × q), if any, have
+coefficients shared across the whole domain.
+
+Returns a named tuple `(; iterations, model, negloglik, converged)`: the number of iterations,
+the fitted model, its negative log-likelihood (without the penalty) and whether the fit
+converged. The fit stops when no single update is predicted to lower the penalized objective
+by more than `tol`, or after `maxiter` iterations.
 
 For `family = ALD(τ)` the pinball loss is smoothed during fitting, starting at
-`smooth_max` and decreasing to `smooth_min` over `smooth_itr` iterations, both 
+`smooth_max` and decreasing to `smooth_min` over `smooth_itr` iterations, both
 relative to the current scale estimate.
 """
 function fitmodel(::Type{VertexGLM}, yfull, Xfull, Sfull, tri;
@@ -404,7 +411,7 @@ function fitmodel(::Type{VertexGLM}, yfull, Xfull, Sfull, tri;
   iter, model, nlogl = _fitmodel_loop_(model, maxiter, tol, opt)
   model.state.converged || @warn "The fit did not converge in $(maxiter) iterations." tol
   model.state.lsfailure > 0 && @warn "The line search failed $(model.state.lsfailure) times; those updates were skipped." backtrack
-  return iter, model, nlogl
+  return (; iterations = iter, model, negloglik = nlogl, converged = model.state.converged)
 end
 
 function _fitmodel_loop_(model::SpatialVertexModel{V}, maxiter, tol, opt) where V <: VertexGLM
@@ -749,6 +756,7 @@ function average_response(m::SpatialVertexModel, s, X, XN; yhat = zeros(size(X, 
   alpha[2] * mu[2] +
   alpha[3] * mu[3]
 end
+
 function pit_residuals(m::SpatialVertexModel, y, X, S; XN = zeros(eltype(X), size(X, 1), 0))
   res = zeros(size(X, 1))
   buffers = mixture_buffers(m)
