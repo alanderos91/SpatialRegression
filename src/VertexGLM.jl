@@ -16,7 +16,7 @@ struct VertexGLM{D <: UnivariateDistribution, L <: Link} <: AbstractVertexModel
   mu::Vector{Float64}         # mean parameter vector, μ = g⁻¹(η)
   offset::Vector{Float64}     # contribution of shared coefficients, x_Nᵀβ_N
   workres::Vector{Float64}    # working residuals, (y - μ) g'(μ)
-  dispersion::Float64         # may be transformed while fitting
+  dispersion::Float64         # inverse dispersion ϕ (internal)
 end
 
 # convenience accesors to hide implementation details
@@ -29,15 +29,6 @@ get_link(model::SpatialVertexModel{V}) where V <: VertexGLM = get_link(first(mod
 needs_dispersion(model::SpatialVertexModel{V}) where V <: VertexGLM = needs_dispersion(first(model.vertex))
 
 infer_vertex_type(::Type{VertexGLM}, ::D, ::L) where {D <: UnivariateDistribution, L <: Link} = VertexGLM{D,L}
-
-function transform_parameters!(model::SpatialVertexModel{V}) where V <: VertexGLM
-  if needs_dispersion(model)
-    for v in eachvertex(model)
-      phi = v.dispersion
-      model.vertex[v.index] = Accessors.@set v.dispersion = 1 / phi
-    end
-  end
-end
 
 function create_vertex(::Type{VertexGLM{D,L}}, index, part, triangles, neighbors, weights, nobs, nvar;
   family::D = Normal(),
@@ -394,12 +385,9 @@ function _fitmodel_loop_(model::SpatialVertexModel{V}, maxiter, tol, opt, needs_
   # Report negative log-likelihood without penalty
   nlogl = eval_loss(model.triobs, model.vertex, model.caches; nchunks)
 
-  # Transform parameters as needed
-  needs_transform && transform_parameters!(model)
-
   # Reflect updated state in model
   model = Accessors.@set model.state =
-    FittedState(true, needs_transform, rho)
+    FittedState(true, false, rho)
 
   return iter, model, nlogl
 end
@@ -594,7 +582,7 @@ function assemble_mixture(x, s, m::SpatialVertexModel; XN = zeros(0))
     clamp!(alpha, 1e-12, 1.0)
     alpha .= alpha / sum(alpha)
     return MixtureModel(
-      [create_component(v.family, v.link, dot(x, v.beta) + offset, v.dispersion) for v in vertex],
+      [create_component(v.family, v.link, dot(x, v.beta) + offset, user_dispersion(v)) for v in vertex],
       alpha
     )
 end
@@ -619,7 +607,7 @@ function _assemble_mixture_(x, s, m::SpatialVertexModel, buffers, offset = 0.0)
   clamp!(alpha, 1e-12, 1.0)
   alpha .= alpha / sum(alpha)
   for (i, v) in enumerate(vertex)
-    prob[i] = create_component(v.family, v.link, dot(x, v.beta) + offset, v.dispersion)
+    prob[i] = create_component(v.family, v.link, dot(x, v.beta) + offset, user_dispersion(v))
   end
   return MixtureModel(prob, alpha)
 end
@@ -634,7 +622,6 @@ end
 
 function predict!(yhat, m::SpatialVertexModel, X, S, buffers; XN = zeros(eltype(X), size(X, 1), 0), kind = :mean)
   check_XN(m, XN)
-  !(m.state.is_transformed) && transform_parameters!(m)
   @views for i in axes(X, 1)
     s = S[:, i]
     x = X[i, :]
@@ -646,7 +633,6 @@ function predict!(yhat, m::SpatialVertexModel, X, S, buffers; XN = zeros(eltype(
       _search_mode_(h)
     end
   end
-  !(m.state.is_transformed) && transform_parameters!(m)
   return yhat
 end
 
@@ -685,8 +671,6 @@ function pit_residuals!(res, m::SpatialVertexModel, y, X, S, buffers; XN = zeros
     t <= m ? (m, s + exp(t - m)) : (t, s * exp(m - t) + one(s))
   end
   check_XN(m, XN)
-  phi = m.vertex[1].dispersion
-  !(m.state.is_transformed) && transform_parameters!(m)
   @views for i in axes(X, 1)
     s = S[:, i]
     x = X[i, :]
@@ -702,7 +686,6 @@ function pit_residuals!(res, m::SpatialVertexModel, y, X, S, buffers; XN = zeros
     logU = mU + log(sU)
     res[i] = logL < logU ? Distributions.invlogcdf(Normal(), logL) : Distributions.invlogccdf(Normal(), logU)
   end
-  !(m.state.is_transformed) && transform_parameters!(m)
   return res
 end
 

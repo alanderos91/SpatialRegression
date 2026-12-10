@@ -199,15 +199,11 @@ function _fitqreg_loop_(model::SpatialVertexModel{V}, maxiter, tol, opt, needs_t
   end
 
   # Report the exact (unsmoothed pinball) negative log-likelihood, without penalty.
-  # Must precede transform_parameters!, since model.state is not yet updated.
   nlogl = eval_negloglik(model; nchunks)
-
-  # Transform parameters as needed
-  needs_transform && transform_parameters!(model)
 
   # Reflect updated state in model
   model = Accessors.@set model.state =
-    FittedState(true, needs_transform, rho)
+    FittedState(true, false, rho)
 
   return iter, model, nlogl
 end

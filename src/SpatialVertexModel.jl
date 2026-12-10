@@ -23,7 +23,6 @@ end
 
 nvar_shared(model::SpatialVertexModel) = length(model.beta_N)
 has_shared(model::SpatialVertexModel) = !isempty(model.beta_N)
-shared_coefficients(model::SpatialVertexModel) = model.beta_N
 
 function check_XN(model::SpatialVertexModel, XN)
   q = nvar_shared(model)
@@ -128,9 +127,9 @@ function initialize!(model::SpatialVertexModel)
   for v in eachvertex(model)
     if !isempty(v.triangles)
       model.vertex[v.index] = initialize_coefficients!(v, model.triobs; use_offset = has_shared(model))
-      model.vertex[v.index] = Accessors.@set v.dispersion = 1.0
     end
   end
+  _set_phi!(model, 1.0)
 end
 #
 # ITERATION
@@ -227,15 +226,11 @@ end
 
 Exact log-density of `y` under the component at vertex `v`, with linear predictor
 `xᵀβⱼ + offset`. Uses the family's own `logpdf` (e.g. the unsmoothed pinball loss for ALD),
-so it does not depend on caches or smoothing. Respects `model.state.is_transformed`.
+so it does not depend on caches or smoothing.
 """
 @inline function vertex_logpdf(model::SpatialVertexModel, v, y, x, offset)
   family, link = v.family, v.link
-  if needs_dispersion(family)
-    phi = model.state.is_transformed ? 1 / v.dispersion : v.dispersion
-  else
-    phi = one(v.dispersion)
-  end
+  phi = needs_dispersion(family) ? v.dispersion : one(v.dispersion)
   eta = dot(x, v.beta) + offset
   mu = meanfun(link, eta)
   return GLMUtilities.logpdf(y, mu, phi, eta, family, link)
@@ -248,8 +243,6 @@ Exact negative log-likelihood of the training data stored in `model`.
 
 Unlike `eval_loss`, this ignores the caches and any smoothing used during optimization
 (e.g. the Moreau envelope for ALD) and evaluates each component's actual log-density.
-It is valid at any point, including after fitting and after `transform_parameters!`,
-provided `model.state` reflects whether parameters are transformed.
 
 See also `eval_negloglik(model, y, X, S; XN)` for new data.
 """
@@ -420,10 +413,7 @@ function update_dispersion!(model, opt, nchunks)
   end
 
   phi = a / b
-
-  for v in eachvertex(model)
-    model.vertex[v.index] = (Accessors.@set v.dispersion = phi)
-  end
+  _set_phi!(model, phi)
 
   return nothing
 end
@@ -464,8 +454,7 @@ function update_shared_coefficients!(model, opt, nchunks)
   ldiv!(Δ, cholesky!(Symmetric(∇²L, :U)), ∇L)
   g = SharedSurrogate(model, opt)
   linesearch!(g, model.beta_N_new, model.beta_N, Δ, opt.backtrack)
-  model.beta_N .= model.beta_N_new
-  update_offsets!(model)
+  set_param_shared_coeff!(model, model.beta_N_new)
 
   return nothing
 end
