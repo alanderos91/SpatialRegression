@@ -100,7 +100,7 @@ end
 
 Penalty strength `λ` used in the most recent fit.
 """
-param_lambda(m::SpatialVertexModel) = m.state.rho # TODO: `m.state.lambda` after the rho → lambda sweep
+param_lambda(m::SpatialVertexModel) = m.state.lambda
 
 """
     param_all(m::SpatialVertexModel) -> NamedTuple

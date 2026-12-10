@@ -42,7 +42,7 @@ function bootstrap(model::SpatialVertexModel{V}, y, X, S, tri, options;
   helper = create_resampler(model, X, S, tri)
   beta_b = zeros(size(X, 2), nvertices, replicates)
   scale_b = zeros(1, nvertices, replicates)
-  rho_ = refit ? zeros(replicates) : [model.state.rho]
+  lambda_ = refit ? zeros(replicates) : [model.state.lambda]
 
   # use parametric bootstrap to generate bootstrap data
   for b in 1:replicates
@@ -52,7 +52,7 @@ function bootstrap(model::SpatialVertexModel{V}, y, X, S, tri, options;
     tend = progress ? time() : 0.0
     progress && println("Replicate $(lpad(b, ndigits(replicates))) / $(replicates): $(rpad(round(tend - tbeg, sigdigits = 4), 5)) seconds")
     if refit
-      rho_[b] = r_b.model.state.rho
+      lambda_[b] = r_b.model.state.lambda
     end
     for (j, v_b) in enumerate(eachvertex(r_b.model))
       @. beta_b[:,j,b] = v_b.beta
@@ -62,7 +62,7 @@ function bootstrap(model::SpatialVertexModel{V}, y, X, S, tri, options;
   # compute ci from the bootstrap data
   beta, scale = bootstrap_ci(model, beta_b, scale_b, alpha, keep)
   results = (;
-    model, replicates, refit, alpha, beta, scale, rho = rho_,
+    model, replicates, refit, alpha, beta, scale, lambda = lambda_,
   )
   return results
 end
@@ -75,19 +75,19 @@ function bootstrap_replicate(model, y_b, X, S, tri, cv_options, options, refit, 
     results = cv(VertexGLM, y_b, X, S, tri;
       cv_options..., options..., family, link, penalty,
     )
-    rho_b = results.best_rho
+    lambda_b = results.best_lambda
   else
     # conditional bootstrap; here be dragons
-    rho_b = undersmooth * model.state.rho
+    lambda_b = undersmooth * model.state.lambda
   end
   # fit the model
   if family isa ALD
     niter, model_b, nlogl = fitqreg(VertexGLM, y_b, X, S, tri;
-      options..., family, link, penalty, rho = rho_b,
+      options..., family, link, penalty, lambda = lambda_b,
     )
   else
     niter, model_b, nlogl = fitmodel(VertexGLM, y_b, X, S, tri;
-      options..., family, link, penalty, rho = rho_b,
+      options..., family, link, penalty, lambda = lambda_b,
     )
   end
   return (; model = model_b, niter, nlogl,)

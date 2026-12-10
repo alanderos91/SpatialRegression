@@ -65,26 +65,24 @@ function eval_penalty_surrogate(penalty::AbstractPenalty, ::Real, weights, gamma
   eval_penalty_surrogate(penalty, betan, weights, gamma, betan)
 end
 
-# TODO: Check SIGNS here
-function accumulate_penalty_derivs!(::L2Squared, grad, hess, v, gamma, rho)
+function accumulate_penalty_derivs!(::L2Squared, grad, hess, v, gamma, lambda)
   beta, weights = v.beta, v.weights
   wsum = sum(weights)
-  wrho = 2 * rho
+  wlambda = 2 * lambda
   nvar = length(beta)
   if nvar > 1
-    BLAS.gemv!('N', -wrho, gamma, weights, true, grad)
-    BLAS.axpy!(wrho*wsum, beta, grad)
+    BLAS.gemv!('N', -wlambda, gamma, weights, true, grad)
+    BLAS.axpy!(wlambda*wsum, beta, grad)
     @inbounds @simd for k in axes(hess, 2)
-      hess[k,k] += wrho*wsum
+      hess[k,k] += wlambda*wsum
     end
   else
-    grad[1] = grad[1] - wrho*dot(gamma, weights) + wrho*wsum*beta[1]
-    hess[1] = hess[1] + wrho*wsum
+    grad[1] = grad[1] - wlambda*dot(gamma, weights) + wlambda*wsum*beta[1]
+    hess[1] = hess[1] + wlambda*wsum
   end
 end
 
-# TODO: Check SIGNS here
-function accumulate_penalty_derivs!(p::L1Approx, grad, hess, v, gamma, rho)
+function accumulate_penalty_derivs!(p::L1Approx, grad, hess, v, gamma, lambda)
   beta, weights = v.beta, v.weights
   epsilon = p.epsilon
   for k in eachindex(beta)
@@ -95,28 +93,28 @@ function accumulate_penalty_derivs!(p::L1Approx, grad, hess, v, gamma, rho)
       c += weights[idx] / q
       d += eta * weights[idx] / q
     end
-    grad[k] += rho*d
-    hess[k,k] += rho*c
+    grad[k] += lambda*d
+    hess[k,k] += lambda*c
   end
 end
 
-function accumulate_penalty_terms!(::L2Squared, RHS, LHS, v, gamma, rho)
+function accumulate_penalty_terms!(::L2Squared, RHS, LHS, v, gamma, lambda)
   beta, weights = v.beta, v.weights
   wsum = sum(weights)
-  wrho = 2 * rho
+  wlambda = 2 * lambda
   nvar = length(beta)
   if nvar > 1
-    BLAS.gemv!('N', wrho, gamma, weights, true, RHS)
+    BLAS.gemv!('N', wlambda, gamma, weights, true, RHS)
     @inbounds @simd for k in axes(LHS, 2)
-      LHS[k,k] += wrho*wsum
+      LHS[k,k] += wlambda*wsum
     end
   else
-    RHS[1] = RHS[1] + wrho*dot(gamma, weights)
-    LHS[1] = LHS[1] + wrho*wsum
+    RHS[1] = RHS[1] + wlambda*dot(gamma, weights)
+    LHS[1] = LHS[1] + wlambda*wsum
   end
 end
 
-function accumulate_penalty_terms!(p::L1Approx, RHS, LHS, v, gamma, rho)
+function accumulate_penalty_terms!(p::L1Approx, RHS, LHS, v, gamma, lambda)
   beta, weights = v.beta, v.weights
   epsilon = p.epsilon
   for k in eachindex(beta)
@@ -127,8 +125,8 @@ function accumulate_penalty_terms!(p::L1Approx, RHS, LHS, v, gamma, rho)
       c += weights[idx] / q
       d += γ[k] * weights[idx] / q
     end
-    RHS[k] += rho*d
-    LHS[k,k] += rho*c
+    RHS[k] += lambda*d
+    LHS[k,k] += lambda*c
   end
 end
 

@@ -299,7 +299,7 @@ function mm_update_coef!(penalty::AbstractPenalty, g::CoefficientSurrogate, v::V
       end
     end
   end
-  accumulate_penalty_derivs!(penalty, ∇L, ∇²L, v, Γ, g.opt.rho)
+  accumulate_penalty_derivs!(penalty, ∇L, ∇²L, v, Γ, g.opt.lambda)
   if v.nvar > 1
     H = Symmetric(∇²L, :U)
     ldiv!(Δ, cholesky!(H), ∇L)
@@ -364,7 +364,7 @@ function local_deviance(::Normal, v::VertexGLM, triobs::Vector{TriangleObs}, wor
 end
 
 """
-    fitmodel(VertexGLM, y, X, S, tri; family, link, rho, kwargs...)
+    fitmodel(VertexGLM, y, X, S, tri; family, link, lambda, kwargs...)
 
 Fit a spatial mixture of GLMs. Returns `(iter, model, nlogl)`.
 
@@ -379,7 +379,7 @@ function fitmodel(::Type{VertexGLM}, yfull, Xfull, Sfull, tri;
     maxiter::Int = 100,
     backtrack::Int = 5,
     tol::Real = 1e-3,
-    rho::Real = 1.0,
+    lambda::Real = 1.0,
     smooth_max::Real = 10.0,   # ALD only
     smooth_min::Real = 0.1,    # ALD only
     smooth_itr::Real = 20,     # ALD only
@@ -393,7 +393,7 @@ function fitmodel(::Type{VertexGLM}, yfull, Xfull, Sfull, tri;
   model = create_model(VT, yfull, Xfull, Sfull, tri; XN, nchunks, family, link, kwargs...)
   initialize!(model)
 
-  opt = (; rho, backtrack, verbose, nchunks, smooth_max, smooth_min, smooth_itr, smooth_rtol)
+  opt = (; lambda, backtrack, verbose, nchunks, smooth_max, smooth_min, smooth_itr, smooth_rtol)
   iter, model, nlogl = _fitmodel_loop_(model, maxiter, tol, opt)
   model.state.converged || @warn "The fit did not converge in $(maxiter) iterations." tol
   return iter, model, nlogl
@@ -401,7 +401,7 @@ end
 
 function _fitmodel_loop_(model::SpatialVertexModel{V}, maxiter, tol, opt) where V <: VertexGLM
   # unpacking + convenient definitions
-  rho, verbose, nchunks = opt.rho, opt.verbose, opt.nchunks
+  lambda, verbose, nchunks = opt.lambda, opt.verbose, opt.nchunks
   update_phi = needs_dispersion(get_family(model))
   f = model
 
@@ -413,7 +413,7 @@ function _fitmodel_loop_(model::SpatialVertexModel{V}, maxiter, tol, opt) where 
   update_caches!(model; nchunks)
 
   # Main loop
-  nlogl = f(rho; nchunks)
+  nlogl = f(lambda; nchunks)
   nlogl_prev = zero(nlogl)
   iter = 0
   converged = false
@@ -437,7 +437,7 @@ function _fitmodel_loop_(model::SpatialVertexModel{V}, maxiter, tol, opt) where 
     # Synchronize algorithm state and evaluate current model
     update_caches!(model; nchunks)
     nlogl_prev = nlogl
-    nlogl = f(rho; nchunks)
+    nlogl = f(lambda; nchunks)
     verbose && @show iter, nlogl, nlogl_prev - nlogl
     @assert is_approx_decrease(nlogl, nlogl_prev, sqrt(eps()))
     converged = abs(nlogl - nlogl_prev) <= (1 + abs(nlogl_prev)) * tol
@@ -445,7 +445,7 @@ function _fitmodel_loop_(model::SpatialVertexModel{V}, maxiter, tol, opt) where 
     # A new smoothing level defines a new objective: re-baseline
     if update_smoothing!(model, opt, iter)
       update_caches!(model; nchunks)
-      nlogl = f(rho; nchunks)
+      nlogl = f(lambda; nchunks)
       converged = false
     end
   end
@@ -454,7 +454,7 @@ function _fitmodel_loop_(model::SpatialVertexModel{V}, maxiter, tol, opt) where 
   nlogl = report_negloglik(model, nchunks)
 
   # Reflect updated state in model
-  model = Accessors.@set model.state = FittedState(true, converged, rho)
+  model = Accessors.@set model.state = FittedState(true, converged, lambda)
 
   return iter, model, nlogl
 end
@@ -465,7 +465,7 @@ function cv(::Type{VertexGLM}, yfull, Xfull, Sfull, tri;
     XN = zeros(eltype(Xfull), size(Xfull, 1), 0),
     train_prop::Real = 0.8,
     nfolds::Int = 5,
-    grid_rho::AbstractVector=[1e-6, 1e-3, 1.0],
+    grid_lambda::AbstractVector=[1e-6, 1e-3, 1.0],
     family::D = Normal(),
     link::L = IdentityLink(),
     maxiter::Int = 100,
@@ -496,7 +496,7 @@ function cv(::Type{VertexGLM}, yfull, Xfull, Sfull, tri;
   dst, src = cv_buffers(yfull, Xfull, XN, Sfull, idx_cv, idx_tes, nfolds)
 
   # Setup before any CV or model fitting takes place
-  itr = grid_rho
+  itr = grid_lambda
   nvals = length(itr)
   nvar = size(Xfull, 2)
   VT = infer_vertex_type(VertexGLM, family, link)
@@ -531,11 +531,11 @@ function cv(::Type{VertexGLM}, yfull, Xfull, Sfull, tri;
     model = SpatialVertexModel(mesh, triobs, vertex, penalty, caches)
     initialize!(model)
 
-    # Cross validate on penalty strength, rho
-    for (i, rho) in enumerate(itr)
-      verbose && println("Fold $(k), rho = $(round(rho, sigdigits=4))")
+    # Cross validate on penalty strength, lambda
+    for (i, lambda) in enumerate(itr)
+      verbose && println("Fold $(k), lambda = $(round(lambda, sigdigits=4))")
       # fit model with target hyperparameter + other fixed parameters
-      opt = (; rho, backtrack, verbose=false, nchunks, smooth_max, smooth_min, smooth_itr, smooth_rtol)
+      opt = (; lambda, backtrack, verbose=false, nchunks, smooth_max, smooth_min, smooth_itr, smooth_rtol)
       fitstats = @timed _fitmodel_loop_(model, maxiter, tol, opt)
 
       # record model fit information
@@ -558,7 +558,7 @@ function cv(::Type{VertexGLM}, yfull, Xfull, Sfull, tri;
   cv_scores = mean(score_val, dims=2) |> vec
   idx = argmin(cv_scores)
 
-  best_rho = grid_rho[idx]
+  best_lambda = grid_lambda[idx]
   results = (;
     # cross validation settings
     idx_cv, idx_tes, nfolds, train_prop,
@@ -568,10 +568,10 @@ function cv(::Type{VertexGLM}, yfull, Xfull, Sfull, tri;
     times_tra, times_val, times_tes,
     cv_scores,
     # optimal hyperparameter(s)
-    grid_rho,
+    grid_lambda,
     best_score = cv_scores[idx],
-    best_rho,
-    best_rho_index = idx,
+    best_lambda,
+    best_lambda_index = idx,
   )
 
   return results

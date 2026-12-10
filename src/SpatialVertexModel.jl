@@ -1,7 +1,7 @@
 struct FittedState
   is_fitted::Bool
   converged::Bool
-  rho::Float64
+  lambda::Float64
 end
 
 struct SpatialVertexModel{V <: AbstractVertexModel, P <: AbstractPenalty, C, M <: VertexMesh} <: AbstractSpatialModel
@@ -195,10 +195,10 @@ end
 #
 # LOSS
 #
-function (f::SpatialVertexModel)(rho; kwargs...)
+function (f::SpatialVertexModel)(lambda; kwargs...)
   loss = eval_loss(f.triobs, f.vertex, f.caches; kwargs...)
   penalty1 = eval_penalty(f.penalty, f.vertex)
-  return loss + rho*penalty1
+  return loss + lambda*penalty1
 end
 
 function eval_loss(triobs::Vector{TriangleObs}, ::Vector{<:AbstractVertexModel}, caches; nchunks::Int = Threads.nthreads(), kwargs...)
@@ -336,7 +336,7 @@ function (g::CoefficientSurrogate)(beta)
   v = model.vertex[j]
   loss = eval_loss_surrogate(beta, v, model.triobs, caches, caches.xi[])
   penalty1 = eval_penalty_surrogate(model.penalty, beta, v.weights, caches.gamma[j], v.beta)
-  return loss + g.opt.rho*penalty1
+  return loss + g.opt.lambda*penalty1
 end
 
 """
