@@ -75,6 +75,15 @@ function update_smoothing!(model::SpatialVertexModel{<:VertexGLM{<:ALD}}, opt, i
 end
 
 """
+Smoothing level after `iter` completed iterations: geometric decay from
+`smooth_max` to `smooth_min` over `smooth_itr` iterations, then constant.
+"""
+function smoothing_schedule(iter, smooth_max, smooth_min, smooth_itr)
+  iter >= smooth_itr && return Float64(smooth_min)
+  return Float64(smooth_max * (smooth_min / smooth_max) ^ (iter / smooth_itr))
+end
+
+"""
     fitqreg(VertexGLM, y, X, S, tri; quantile = 0.5, kwargs...)
 
 Quantile regression: `fitmodel` with `family = ALD(quantile)` and the identity link.
@@ -85,29 +94,6 @@ function fitqreg(::Type{VertexGLM}, yfull, Xfull, Sfull, tri;
   )
   #
   fitmodel(VertexGLM, yfull, Xfull, Sfull, tri;
-    family = ALD(quantile),
-    link = IdentityLink(),
-    kwargs...
-  )
-end
-
-"""
-Smoothing level after `iter` completed iterations: geometric decay from
-`smooth_max` to `smooth_min` over `smooth_itr` iterations, then constant.
-"""
-function smoothing_schedule(iter, smooth_max, smooth_min, smooth_itr)
-  iter >= smooth_itr && return Float64(smooth_min)
-  return Float64(smooth_max * (smooth_min / smooth_max) ^ (iter / smooth_itr))
-end
-#
-# CROSS VALIDATION
-#
-function cv(::Type{VertexGLM{ALD}}, yfull, Xfull, Sfull, tri;
-    quantile::Real = 0.5,
-    kwargs...
-  )
-  #
-  cv(VertexGLM, yfull, Xfull, Sfull, tri;
     family = ALD(quantile),
     link = IdentityLink(),
     kwargs...

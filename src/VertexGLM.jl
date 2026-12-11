@@ -113,8 +113,6 @@ function surrogate_logf(family, link, y, eta, mu_anchor, phi, xi)
   return GLMUtilities.loglik(family, link, y, eta, mu, phi, xi)
 end
 
-_dot_(x, beta) = length(beta) == 1 ? x[1]*beta[1] : dot(x, beta)
-
 function _eval_loss_surrogate_(etafun::F, v::VertexGLM, triobs, caches) where F
   family, link, phi, xi = v.family, v.link, v.dispersion, caches.xi[]
   logl = foldl_mixtures(0.0, v, triobs, caches) do acc, T, i, idx, z
@@ -140,84 +138,6 @@ end
 #
 # UPDATES
 #
-function _global_linpred!(eta, T::TriangleObs, theta, p)
-  # η = X θ[1:p] + XN θ[p+1:end] for the rows of one triangle
-  mul!(eta, T.X, view(theta, 1:p))
-  mul!(eta, T.XN, view(theta, p+1:length(theta)), true, true)
-  return eta
-end
-
-"""
-Negative log-likelihood of a single GLM with dispersion 1.
-"""
-struct GlobalGLMObjective{D,L}
-  triobs::Vector{TriangleObs}
-  family::D
-  link::L
-  p::Int
-  eta::Vector{Float64}   # buffer, length = largest triangle
-end
-
-function (f::GlobalGLMObjective)(theta)
-  nll = zero(Float64)
-  for T in f.triobs
-    eta = _global_linpred!(view(f.eta, eachindex(T.y)), T, theta, f.p)
-    for (i, y) in enumerate(T.y)
-      mu = meanfun(f.link, eta[i])
-      nll -= GLMUtilities.loglik(f.family, f.link, y, eta[i], mu, one(Float64), zero(Float64))
-    end
-  end
-  return nll
-end
-
-"""
-    global_glm_coefficients(triobs, family, link; maxiter = 50, tol = 1e-8, backtrack = 10)
-
-Fit one GLM of `y` on `[X XN]` across all triangles by Fisher scoring.
-Streams over `triobs` to avoid data duplication. Returns `(beta, beta_N)`.
-"""
-function global_glm_coefficients(triobs::Vector{TriangleObs}, family, link;
-  maxiter::Int = 50,
-  tol::Real = 1e-8,
-  backtrack::Int = 10,
-  )
-  #
-  p, q = size(first(triobs).X, 2), size(first(triobs).XN, 2)
-  m = p + q
-  theta, theta_new = zeros(m), zeros(m)
-  ∇, H, Δ, xt = zeros(m), zeros(m, m), zeros(m), zeros(m)
-  f = GlobalGLMObjective(triobs, family, link, p, zeros(maximum(T -> length(T.y), triobs)))
-
-  nll = f(theta)
-  converged = false
-  for _ in 1:maxiter
-    fill!(∇, 0); fill!(H, 0)
-    for T in triobs
-      eta = _global_linpred!(view(f.eta, eachindex(T.y)), T, theta, p)
-      for (i, y) in enumerate(T.y)
-        mu = meanfun(link, eta[i])
-        d, r = irls_pair(family, link, y, eta[i], mu, zero(mu))
-        copyto!(xt, 1, view(T.X, i, :), 1, p)
-        copyto!(xt, p+1, view(T.XN, i, :), 1, q)
-        BLAS.axpy!(-d*r, xt, ∇)        # gradient of the negative log-likelihood
-        BLAS.syr!('U', d, xt, H)       # Fisher information (upper triangle)
-      end
-    end
-    solve_spd!(Δ, H, ∇; check = false) || throw(ArgumentError(
-      "Could not fit the starting GLM: its information matrix is singular. " *
-      "Check X and XN for collinear columns, or, for Bernoulli, for separated data."))
-    t = linesearch!(f, theta_new, theta, Δ, backtrack)
-    iszero(t) && break  # no decrease along the scoring direction
-    nll_new = f(theta_new)
-    copyto!(theta, theta_new)
-    converged = abs(nll - nll_new) <= tol * (1 + abs(nll))
-    nll = nll_new
-    converged && break
-  end
-  converged || @warn "Global GLM initialization did not converge; continuing from the last iterate."
-  return theta[1:p], theta[p+1:end]
-end
-
 function irls_pair(family::UnivariateDistribution, link::Link, y, eta, mu, xi)
   dμdη = meanderiv(link, eta)
   r = (y - mu) / dμdη
@@ -225,42 +145,18 @@ function irls_pair(family::UnivariateDistribution, link::Link, y, eta, mu, xi)
   return d, r
 end
 
-@inline function rank1_update!(∇, H, x, g, h)
-  if length(x) == 1
-    @inbounds ∇[1] += g * x[1]
-    @inbounds H[1] += h * x[1] * x[1]
-  else
-    BLAS.axpy!(g, x, ∇)
-    BLAS.syr!('U', h, x, H)
-  end
-  return nothing
-end
-
-@inline function solve_spd!(Δ, H, ∇; check::Bool = true)
-  if length(∇) == 1
-    h = @inbounds H[1]
-    if !(h > zero(h)) # also catches NaN
-      check && throw(PosDefException(1))
-      return false
-    end
-    @inbounds Δ[1] = ∇[1] / h
-    return true
-  end
-  # general case
-  C = cholesky!(Symmetric(H, :U); check = false)
-  if !issuccess(C)
-    check && throw(PosDefException(C.info))
-    return false
-  end
-  ldiv!(Δ, C, ∇)
-  return true
-end
-
 function accumulate_irls!(row::R, ∇, H, v::VertexGLM, triobs, caches) where R
   family, link, phi, xi = v.family, v.link, v.dispersion, caches.xi[]
   foreach_mixture(v, triobs, caches) do T, i, idx, z
     d, r = irls_pair(family, link, T.y[i], v.eta[idx], v.mu[idx], xi)
     rank1_update!(∇, H, row(T, i), -z * d * r * phi, z * d * phi)
+  end
+  return nothing
+end
+
+function accumulate_shared_derivs!(∇, H, v::VertexGLM, triobs::Vector{TriangleObs}, caches)
+  accumulate_irls!(∇, H, v, triobs, caches) do T, i
+    view(T.XN, i, :)
   end
   return nothing
 end
@@ -290,13 +186,6 @@ function mm_update_coef!(
   return v, t, dec
 end
 
-function accumulate_shared_derivs!(∇, H, v::VertexGLM, triobs::Vector{TriangleObs}, caches)
-  accumulate_irls!(∇, H, v, triobs, caches) do T, i
-    view(T.XN, i, :)
-  end
-  return nothing
-end
-
 """
 Vertex `v`'s contribution `(∑ zᵢⱼ, ∑ zᵢⱼ Dᵢⱼ)` to the dispersion update, with
 `Dᵢⱼ = deviance(family, yᵢ, μᵢⱼ, ξ)` at the anchor. `update_dispersion!` reduces
@@ -310,7 +199,9 @@ function local_deviance(v::VertexGLM, triobs::Vector{TriangleObs}, caches)
     return (n_new, dev_new)
   end
 end
-
+#
+# ESTIMATION
+#
 """
     fitmodel(VertexGLM, y, X, S, tri; family, link, lambda, XN, penalty, maxiter, tol, kwargs...)
 
@@ -424,188 +315,6 @@ function _fitmodel_loop_(model::SpatialVertexModel{V}, maxiter, tol, nchunks, op
   return iter, model, nlogl
 end
 #
-# CROSS VALIDATION
-#
-"""
-    cv(VertexGLM, y, X, S, tri; grid_lambda, nfolds = 5, train_prop = 0.8, rng, kwargs...)
-
-Choose the penalty strength `lambda` from `grid_lambda` by `nfolds`-fold cross validation.
-The grid is evaluated, and returned, in descending order.
-
-A random `train_prop` share of the data is used for cross validation and the rest is held out
-as a test set; `rng` controls this split. Each subset is scored by its negative
-log-likelihood. Other keywords (`family`, `link`, `penalty`, `maxiter`, `tol`, ...) are used
-as in `fitmodel`.
-
-Returns a named tuple with
-- `grid_lambda`: the grid, sorted in descending order;
-- `score_tra`, `score_val`, `score_tes`: scores, one row per entry of the returned
-  `grid_lambda` and one column per fold;
-- `cv_scores`: mean validation score for each entry of the returned `grid_lambda`;
-- `best_lambda`, `best_lambda_index`, `best_score`: the minimizer of `cv_scores`;
-- `niter_tra`, `conv_tra`: iterations and convergence flag of each fit;
-- `idx_cv`, `idx_tes`, and timings.
-"""
-function cv(::Type{VertexGLM}, yfull, Xfull, Sfull, tri;
-    XN = zeros(eltype(Xfull), size(Xfull, 1), 0),
-    train_prop::Real = 0.8,
-    nfolds::Int = 5,
-    rng::AbstractRNG = default_rng(),
-    grid_lambda::AbstractVector=[1e-6, 1e-3, 1.0],
-    family::D = Normal(),
-    link::L = IdentityLink(),
-    maxiter::Int = 100,
-    backtrack::Int = 5,
-    tol::Real = 1e-3,
-    nchunks::Int = Threads.nthreads(),
-    verbose::Bool = false,
-    smooth_max::Real = 10.0,   # ALD only
-    smooth_min::Real = 0.1,    # ALD only
-    smooth_itr::Real = 20,     # ALD only
-    smooth_rtol::Real = 0.1,   # ALD only
-    penalty::P = L2Squared(),
-    kwargs...
-    # intercept = all(isequal(1), view(Xfull, :, 1)),
-  ) where {D <: UnivariateDistribution, L <: Link, P <: AbstractPenalty}
-  check_family_link(family, link)
-  # Build the mesh once; it is shared by every fold
-  mesh = VertexMesh(tri)
-  check_design(Xfull, XN)
-
-  # Shuffle data, then split data into CV subset and test subset.
-  n = length(yfull)
-  idx_shuffle = shuffleobs(rng, 1:n)
-  aa, bb = splitobs(n; at = train_prop)
-  idx_cv, idx_tes = getobs(idx_shuffle, aa), getobs(idx_shuffle, bb)
-
-  # Buffers to help us materialize data.
-  dst, src = cv_buffers(yfull, Xfull, XN, Sfull, idx_cv, idx_tes, nfolds)
-
-  # Setup before any CV or model fitting takes place
-  itr = sort(grid_lambda; rev = true)
-  nvals = length(itr)
-  nvar = size(Xfull, 2)
-  VT = infer_vertex_type(VertexGLM, family, link)
-
-  score_tra = zeros(nvals, nfolds)
-  score_val = zeros(nvals, nfolds)
-  score_tes = zeros(nvals, nfolds)
-
-  niter_tra = zeros(Int, nvals, nfolds)
-  conv_tra  = falses(nvals, nfolds)
-
-  times_fit = zeros(nvals, nfolds)
-  times_tra = zeros(nvals, nfolds)
-  times_val = zeros(nvals, nfolds)
-  times_tes = zeros(nvals, nfolds)
-
-  result1 = (score_tra, score_val, score_tes)
-  result2 = (times_tra, times_val, times_tes)
-
-  for (k, (idx_tra, idx_val)) in enumerate(kfolds(idx_cv; k=nfolds))
-    # iterator specifying each of the three subsets
-    sub = (idx_tra, idx_val, idx_tes)
-
-    # retrieve training data
-    y_tra, X_tra, XN_tra, S_tra = materialize_data!(dst, src, idx_tra)
-
-    # Initialize model with training data
-    triobs = create_triobs_set(y_tra, X_tra, S_tra, mesh; XN = XN_tra, nchunks)
-    vertex = create_vertex_set(VT, mesh, triobs, nvar; family, link, kwargs...)
-    caches = build_caches(triobs, vertex, penalty, nvar, nchunks)
-    model = SpatialVertexModel(mesh, triobs, vertex, penalty, caches)
-    initialize!(model)
-
-    # Cross validate on penalty strength, lambda
-    for (i, lambda) in enumerate(itr)
-      verbose && println("Fold $(k), lambda = $(round(lambda, sigdigits=4))")
-      # fit model with target hyperparameter + other fixed parameters
-      opt = (; lambda, backtrack, verbose=false, smooth_max, smooth_min, smooth_itr, smooth_rtol)
-      fitstats = @timed _fitmodel_loop_(model, maxiter, tol, nchunks, opt)
-
-      # record model fit information
-      niter_tra[i,k] = fitstats.value[1]
-      conv_tra[i,k]  = fitstats.value[2].state.converged
-      times_fit[i,k] = fitstats.time
-
-      # score model on different subsets
-      for (idx, arr1, arr2) in zip(sub, result1, result2)
-        y, X, XN_, S = materialize_data!(dst, src, idx)
-        predstats = @timed eval_negloglik(model, y, X, S; XN = XN_, nchunks)
-        arr1[i,k] = predstats.value
-        arr2[i,k] = predstats.time
-      end
-    end
-  end
-
-  # assemble results
-  cv_scores = mean(score_val, dims=2) |> vec
-  idx = argmin(cv_scores)
-
-  best_lambda = itr[idx]
-  results = (;
-    # cross validation settings
-    idx_cv, idx_tes, nfolds, train_prop,
-    # cross validation results
-    score_tra, score_val, score_tes,
-    times_fit, niter_tra, conv_tra,
-    times_tra, times_val, times_tes,
-    cv_scores,
-    # optimal hyperparameter(s)
-    grid_lambda = itr,
-    best_score = cv_scores[idx],
-    best_lambda,
-    best_lambda_index = idx,
-  )
-
-  return results
-end
-
-"""
-Allocate buffers large enough for any training, validation, or test subset, so data can be
-materialized without reallocating. Returns `(dst, src)` as `(y, X, XN, S)` tuples.
-"""
-function cv_buffers(yfull, Xfull, XN, Sfull, idx_cv, idx_tes, nfolds)
-  tmp_tra, tmp_val = kfolds(length(idx_cv), nfolds)
-  max_size_tra = maximum(length, tmp_tra)
-  max_size_val = maximum(length, tmp_val)
-  max_size_tes = length(idx_tes)
-  n_buf = max(max_size_tra, max_size_val, max_size_tes)
-  y_buf = similar(yfull, n_buf)
-  X_buf = similar(Xfull, (n_buf, size(Xfull, 2)))
-  XN_buf = similar(XN, (n_buf, size(XN, 2)))
-  S_buf = similar(Sfull, (size(Sfull, 1), n_buf))
-  dst = (y_buf, X_buf, XN_buf, S_buf)
-  src = (yfull, Xfull, XN, Sfull)
-  return dst, src
-end
-
-# Helper functions to materialize data from (y, X, XN, S) tuples
-function materialize_data!(dst, src, idx, obsdim)
-  src_lazy = obsview(src, idx, obsdim)
-  n = length(src_lazy)
-  src_view = _get_view_(src_lazy, n, obsdim)
-  dst_view = _get_view_(dst, n, obsdim)
-  dst_view .= src_view
-  return dst_view
-end
-
-function materialize_data!(dst, src, idx)
-  y_  = materialize_data!(dst[1], src[1], idx, ObsDim(1))
-  X_  = materialize_data!(dst[2], src[2], idx, ObsDim(1))
-  XN_ = materialize_data!(dst[3], src[3], idx, ObsDim(1))
-  S_  = materialize_data!(dst[4], src[4], idx, ObsDim(2))
-  return y_, X_, XN_, S_
-end
-
-# Always guarantee linear indexing to ensure BLAS/LAPACK work
-_get_view_(dst::MLUtils.ArrayObsView{1,<:Vector,<:AbstractVector}, _, _) = view(dst.data, dst.indices)
-_get_view_(dst::MLUtils.ArrayObsView{1,<:Matrix,<:AbstractVector}, _, _) = view(dst.data, dst.indices, :)
-_get_view_(dst::MLUtils.ArrayObsView{2,<:Matrix,<:AbstractVector}, _, _) = view(dst.data, :, dst.indices)
-_get_view_(dst::Vector, n, ::ObsDim{1}) = view(dst, 1:n)
-_get_view_(dst::Matrix, n, ::ObsDim{1}) = view(dst, 1:n, :)
-_get_view_(dst::Matrix, n, ::ObsDim{2}) = view(dst, :, 1:n)
-#
 # COEFFICIENTS
 #
 """
@@ -653,10 +362,11 @@ end
 """
     predict(model, X, S; XN, kind = :mean)
 
-Predicted response for row `i` of `X` at location `S[:, i]`. With `kind = :mean` this is the
-mean of the fitted mixture; for `ALD(τ)` fits that is the mean of the fitted distribution,
-not its τ-quantile. `kind = :mode` gives the mixture mode and is currently available for
-Normal fits only. `XN` holds the covariates for the shared coefficients, if the model has any.
+Predicted response for row `i` of `X` at location `S[:, i]`.
+  
+- With `kind = :mean` this is the mixture mean.
+- With `kind = :mode` this is the mixture mode. Only available for `Normal`.
+- `XN` holds the covariates for the shared coefficients, if the model has any.
 """
 function predict(m::SpatialVertexModel, X, S; XN = zeros(eltype(X), size(X, 1), 0), kind = :mean)
   yhat = zeros(size(X, 1))
@@ -679,48 +389,6 @@ function predict!(yhat, m::SpatialVertexModel, X, S, buffers; XN = zeros(eltype(
     end
   end
   return yhat
-end
-
-function average_response(m::SpatialVertexModel, s, X, XN; yhat = zeros(size(X, 1)), offset = zeros(size(X, 1)))
-  check_XN(m, XN)
-  alpha = zeros(3)
-  vertex = map(t -> m.vertex[t], locate_barycentric!(alpha, zeros(2, 3), m.mesh, s))
-  mul!(offset, XN, m.beta_N)
-  mu = zeros(3)
-  for (i, v) in enumerate(vertex)
-    copyto!(yhat, offset)
-    mul!(yhat, X, v.beta, 1.0, 1.0)   # yhat holds η here
-    disp = user_dispersion(v)
-    mu[i] = mean(eta -> mean(create_component(v.family, v.link, eta, disp)), yhat)
-  end
-  return alpha[1] * mu[1] +
-  alpha[2] * mu[2] +
-  alpha[3] * mu[3]
-end
-
-function pit_residuals(m::SpatialVertexModel, y, X, S; XN = zeros(eltype(X), size(X, 1), 0))
-  res = zeros(size(X, 1))
-  buffers = mixture_buffers(m)
-  pit_residuals!(res, m, y, X, S, buffers; XN)
-end
-
-function pit_residuals!(res, m::SpatialVertexModel, y, X, S, buffers; XN = zeros(eltype(X), size(X, 1), 0))
-  check_XN(m, XN)
-  @views for i in axes(X, 1)
-    h  = _assemble_mixture_(X[i, :], S[:, i], m, buffers, dot(XN[i, :], m.beta_N))
-    yi = y[i]
-    alpha = ntuple(k -> h.prior.p[k], Val(3))
-    logF  = ntuple(k -> Distributions.logcdf(h.components[k], yi), Val(3))
-    logS  = ntuple(k -> Distributions.logccdf(h.components[k], yi), Val(3))
-    logL = weighted_logsumexp(alpha, logF)
-    logU = weighted_logsumexp(alpha, logS)
-    if logL < logU
-      res[i] = Distributions.invlogcdf(Normal(), logL)
-    else
-      res[i] = Distributions.invlogccdf(Normal(), logU)
-    end
-  end
-  return res
 end
 
 function _search_mode_(h)
@@ -766,3 +434,47 @@ end
 # function __mm_update_mode__(::Poisson, alpha, mu, logf)
 
 # end
+
+function average_response(m::SpatialVertexModel, s, X, XN; yhat = zeros(size(X, 1)), offset = zeros(size(X, 1)))
+  check_XN(m, XN)
+  alpha = zeros(3)
+  vertex = map(t -> m.vertex[t], locate_barycentric!(alpha, zeros(2, 3), m.mesh, s))
+  mul!(offset, XN, m.beta_N)
+  mu = zeros(3)
+  for (i, v) in enumerate(vertex)
+    copyto!(yhat, offset)
+    mul!(yhat, X, v.beta, 1.0, 1.0)   # yhat holds η here
+    disp = user_dispersion(v)
+    mu[i] = mean(eta -> mean(create_component(v.family, v.link, eta, disp)), yhat)
+  end
+  return alpha[1] * mu[1] +
+  alpha[2] * mu[2] +
+  alpha[3] * mu[3]
+end
+#
+# DIAGNOSTICS
+#
+function pit_residuals(m::SpatialVertexModel, y, X, S; XN = zeros(eltype(X), size(X, 1), 0))
+  res = zeros(size(X, 1))
+  buffers = mixture_buffers(m)
+  pit_residuals!(res, m, y, X, S, buffers; XN)
+end
+
+function pit_residuals!(res, m::SpatialVertexModel, y, X, S, buffers; XN = zeros(eltype(X), size(X, 1), 0))
+  check_XN(m, XN)
+  @views for i in axes(X, 1)
+    h  = _assemble_mixture_(X[i, :], S[:, i], m, buffers, dot(XN[i, :], m.beta_N))
+    yi = y[i]
+    alpha = ntuple(k -> h.prior.p[k], Val(3))
+    logF  = ntuple(k -> Distributions.logcdf(h.components[k], yi), Val(3))
+    logS  = ntuple(k -> Distributions.logccdf(h.components[k], yi), Val(3))
+    logL = weighted_logsumexp(alpha, logF)
+    logU = weighted_logsumexp(alpha, logS)
+    if logL < logU
+      res[i] = Distributions.invlogcdf(Normal(), logL)
+    else
+      res[i] = Distributions.invlogccdf(Normal(), logU)
+    end
+  end
+  return res
+end

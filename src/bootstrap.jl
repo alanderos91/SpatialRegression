@@ -122,7 +122,6 @@ function bootstrap_replicate(model, y_b, X, S, XN, tri, rng, cv_options, options
   return fitmodel(VertexGLM, y_b, X, S, tri;
     options..., XN, family, link, penalty, lambda = lambda_b,
   )
-  return (; model = model_b, niter, nlogl,)
 end
 
 """

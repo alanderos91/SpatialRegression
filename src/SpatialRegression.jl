@@ -24,9 +24,9 @@ import ChunkSplitters: is_chunkable
 # Isolate Distributions + GLM code in separate module.
 # Any required imports are handled in the module and available here.
 include("GLMUtilities.jl")
-include("utilities.jl")
 using .GLMUtilities
 import .GLMUtilities: needs_dispersion
+include("utilities.jl")
 
 # Export adaptive refinement tools
 include("AdaptiveRefinement.jl")
@@ -61,6 +61,7 @@ export param_dispersion,
 include("penalty.jl")
 export L2Squared, L1Approx
 
+include("cv.jl")
 include("bootstrap.jl")
 include("plotting.jl")
 

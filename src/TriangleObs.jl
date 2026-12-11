@@ -1,60 +1,6 @@
-"""
-    TriangleObs(triangle, idx, y, X, XN, S, A, V)
-
-Represents a collection of observations, `(y, X, XN, S)`, that lie within a `triangle`.
-`X` holds spatial covariates (coefficients vary by vertex) and `XN` holds non-spatial
-covariates (coefficients `beta_N` shared by all vertices); `XN` may have zero columns.
-
-Users should create `TriangleObs` instances using `create_triangle_obs()` instead of
-invoking this type's constructors directly.
-
-The following invariants hold for instances of `TriangleObs`:
-
-- `triangle` is a tuple `(j,k,l)` of vertex indices in ascending order (`j < k < l`).
-- `idx` contains indices into the parent arrays of `(y, X, S)`.
-"""
-struct TriangleObs
-  triangle::Tuple{Int,Int,Int} # vertex indices (j,k,l) in ascending order
-  idx::Vector{Int}    # set of indices into original data (y, X)
-  y::Vector{Float64}  # response local to triangle
-  X::Matrix{Float64}  # spatial covariates local to triangle, stored in rows
-  XN::Matrix{Float64} # non-spatial covariates local to triangle, stored in rows
-  S::Matrix{Float64}  # Cartesian coordinates, stored in columns
-  A::Matrix{Float64}  # mixture weights as barycentric coordinates, stored in columns
-  V::Matrix{Float64}  # vertices of triangle, stored in columns
-
-  function TriangleObs(
-    triangle::NTuple{3,Int},
-    idx::Vector{Int},
-    y::Vector{Float64},
-    X::Matrix{Float64},
-    XN::Matrix{Float64},
-    S::Matrix{Float64},
-    A::Matrix{Float64},
-    V::Matrix{Float64}
-  )
-    #
-    @assert triangle[1] < triangle[2] < triangle[3] "Encountered violation of triangle invariant j < k < l"
-    @assert length(y) == length(idx)
-    @assert length(y) == size(X, 1)
-    @assert length(y) == size(XN, 1)
-    @assert length(y) == size(S, 2)
-    @assert length(y) == size(A, 2)
-    @assert size(V) == (2, 3)
-    new(triangle, idx, y, X, XN, S, A, V)
-  end
-end
-
-function Base.show(io::IO, tobs::TriangleObs)
-  T = tobs.triangle
-  n, p = size(tobs.X)
-  q = size(tobs.XN, 2)
-  print(io, "Triangle $(T)\n")
-  print(io, "  number of samples: $(n)\n")
-  print(io, "  number of spatial features: $(p)\n")
-  print(io, "  number of non-spatial features: $(q)\n")
-end
-
+#
+# VertexMesh AND TRIANGLE LOCATION
+#
 """
     VertexMesh(tri::Triangulation)
 
@@ -92,6 +38,8 @@ function VertexMesh(tri::Triangulation)
   return VertexMesh(tri, ids, id2loc, loc)
 end
 
+nvertices(mesh::VertexMesh) = length(mesh.ids)
+
 """
 Throw an `ArgumentError` if some edge of `tri` is shorter than `rtol` times
 the median edge length. Near-duplicate vertices make the penalty weights
@@ -110,8 +58,6 @@ function check_vertex_spacing(tri; rtol = 1e-8)
   end
   return nothing
 end
-
-nvertices(mesh::VertexMesh) = length(mesh.ids)
 
 """
     locate(mesh::VertexMesh, s; kwargs...)
@@ -171,6 +117,80 @@ function locate(mesh::Triangulation, s;
     end
   end
   return sort(T)
+end
+
+"""
+    locate_barycentric!(alpha, V, mesh, s; kwargs...)
+
+Find the enclosing triangle of `s` and write clamped barycentric coordinates
+to `alpha`. `V` is a 2×3 buffer for the triangle's vertex locations; `kwargs` are propagated to `locate`.
+"""
+@inline function locate_barycentric!(alpha, V, mesh, s; kwargs...)
+  j, k, l = locate(mesh, s; kwargs...)
+  for (col, t) in enumerate((j, k, l)), row in 1:2
+    V[row, col] = mesh.loc[t][row]
+  end
+  barycentric!(alpha, s, V)
+  clamp_barycentric!(alpha)
+  return j, k, l
+end
+#
+# TriangleObs
+#
+"""
+    TriangleObs(triangle, idx, y, X, XN, S, A, V)
+
+Represents a collection of observations, `(y, X, XN, S)`, that lie within a `triangle`.
+`X` holds spatial covariates (coefficients vary by vertex) and `XN` holds non-spatial
+covariates (coefficients `beta_N` shared by all vertices); `XN` may have zero columns.
+
+Users should create `TriangleObs` instances using `create_triangle_set()` instead of invoking this type's constructors directly.
+
+The following invariants hold for instances of `TriangleObs`:
+
+- `triangle` is a tuple of vertex indices in ascending order (`j < k < l`).
+- `idx` contains indices into the parent arrays of `(y, X, S)`.
+"""
+struct TriangleObs
+  triangle::Tuple{Int,Int,Int} # vertex indices (j,k,l) in ascending order
+  idx::Vector{Int}    # set of indices into original data (y, X)
+  y::Vector{Float64}  # response local to triangle
+  X::Matrix{Float64}  # spatial covariates local to triangle, stored in rows
+  XN::Matrix{Float64} # non-spatial covariates local to triangle, stored in rows
+  S::Matrix{Float64}  # Cartesian coordinates, stored in columns
+  A::Matrix{Float64}  # mixture weights as barycentric coordinates, stored in columns
+  V::Matrix{Float64}  # vertices of triangle, stored in columns
+
+  function TriangleObs(
+    triangle::NTuple{3,Int},
+    idx::Vector{Int},
+    y::Vector{Float64},
+    X::Matrix{Float64},
+    XN::Matrix{Float64},
+    S::Matrix{Float64},
+    A::Matrix{Float64},
+    V::Matrix{Float64}
+  )
+    #
+    @assert triangle[1] < triangle[2] < triangle[3] "Encountered violation of triangle invariant j < k < l"
+    @assert length(y) == length(idx)
+    @assert length(y) == size(X, 1)
+    @assert length(y) == size(XN, 1)
+    @assert length(y) == size(S, 2)
+    @assert length(y) == size(A, 2)
+    @assert size(V) == (2, 3)
+    new(triangle, idx, y, X, XN, S, A, V)
+  end
+end
+
+function Base.show(io::IO, tobs::TriangleObs)
+  T = tobs.triangle
+  n, p = size(tobs.X)
+  q = size(tobs.XN, 2)
+  print(io, "Triangle $(T)\n")
+  print(io, "  number of samples: $(n)\n")
+  print(io, "  number of spatial features: $(p)\n")
+  print(io, "  number of non-spatial features: $(q)\n")
 end
 
 """
@@ -259,7 +279,9 @@ function get_triangle_vertices(Tobs::TriangleObs, index)
   end
   return pos
 end
-
+#
+# TriangleObsIterator
+#
 struct TriangleObsIterator{T}
   triobs::Vector{TriangleObs}
   subset::T

@@ -86,6 +86,39 @@ macro safe_blas(code_block, options...)
   end
   return esc(expr)
 end
+
+_dot_(x, beta) = length(beta) == 1 ? x[1]*beta[1] : dot(x, beta)
+
+@inline function rank1_update!(∇, H, x, g, h)
+  if length(x) == 1
+    @inbounds ∇[1] += g * x[1]
+    @inbounds H[1] += h * x[1] * x[1]
+  else
+    BLAS.axpy!(g, x, ∇)
+    BLAS.syr!('U', h, x, H)
+  end
+  return nothing
+end
+
+@inline function solve_spd!(Δ, H, ∇; check::Bool = true)
+  if length(∇) == 1
+    h = @inbounds H[1]
+    if !(h > zero(h)) # also catches NaN
+      check && throw(PosDefException(1))
+      return false
+    end
+    @inbounds Δ[1] = ∇[1] / h
+    return true
+  end
+  # general case
+  C = cholesky!(Symmetric(H, :U); check = false)
+  if !issuccess(C)
+    check && throw(PosDefException(C.info))
+    return false
+  end
+  ldiv!(Δ, C, ∇)
+  return true
+end
 #
 # TRIANGULATION
 #
@@ -121,6 +154,18 @@ function linesearch!(f, βₙ₊₁, βₙ, Δ, backtrack)
   end
   return t
 end
+
+# Trait for toggling linesearch depending on structure of surrogate.
+# This uses an opt-out approach.
+needs_linesearch(::UnivariateDistribution, ::Link) = true
+needs_linesearch(::Normal, ::IdentityLink) = false
+needs_linesearch(::ALD, ::IdentityLink) = false
+
+function mm_step!(g, βnew, β, Δ, backtrack, do_linesearch)
+  do_linesearch && return linesearch!(g, βnew, β, Δ, backtrack)
+  @. βnew = β - Δ
+  return 1.0
+end
 #
 # MISC
 #
@@ -128,4 +173,34 @@ macro get_triple(A, i)
   A = esc(A)
   i = esc(i)
   return quote ($A[1,$i], $A[2,$i], $A[3,$i]) end
+end
+
+# Overload to forbid unsupported (`family`, `link`) pairs.
+check_family_link(family, link) = nothing
+check_family_link(::ALD, link) = link isa IdentityLink ||
+  throw(ArgumentError("The ALD family supports only the identity link; got $(link)."))
+
+function check_XN(model, XN)
+  q = nvar_shared(model)
+  size(XN, 2) == q || throw(DimensionMismatch(
+    "Model has $(q) non-spatial coefficients but XN has $(size(XN, 2)) columns."
+  ))
+  return nothing
+end
+
+"""
+Check identifiability via Cholesky decomposition.
+In particular, only one of `XN` or `X` may contain an intercept term.
+"""
+function check_design(X, XN)
+  size(XN, 1) == size(X, 1) || throw(DimensionMismatch("XN has $(size(XN, 1)) rows but X has $(size(X, 1))."))
+  isempty(XN) && return nothing
+  G = [X'X X'XN; XN'X XN'XN]
+  if rank(Symmetric(G)) < size(G, 2)
+    throw(ArgumentError(
+      "The joint design [X XN] is rank deficient; non-spatial coefficients are not identifiable. " *
+      "Check that XN does not duplicate columns of X (e.g. an intercept)."
+    ))
+  end
+  return nothing
 end

@@ -51,17 +51,6 @@ function SpatialVertexModel(mesh, triobs, vertex, penalty, caches)
   return SpatialVertexModel(mesh, triobs, vertex, zeros(q), zeros(q), penalty, caches, state)
 end
 
-# Overload to forbid unsupported (`family`, `link`) pairs.
-check_family_link(family, link) = nothing
-check_family_link(::ALD, link) = link isa IdentityLink ||
-  throw(ArgumentError("The ALD family supports only the identity link; got $(link)."))
-
-# Trait for toggling linesearch depending on structure of surrogate.
-# This uses an opt-out approach.
-needs_linesearch(::UnivariateDistribution, ::Link) = true
-needs_linesearch(::Normal, ::IdentityLink) = false
-needs_linesearch(::ALD, ::IdentityLink) = false
-
 # Used for Moreau majorization. Defaults to a no-op except the ALD case.
 init_smoothing!(model::SpatialVertexModel, opt) = nothing
 update_smoothing!(model::SpatialVertexModel, opt, iter) = false
@@ -69,14 +58,6 @@ update_smoothing!(model::SpatialVertexModel, opt, iter) = false
 # Convenience functions
 nvar_shared(model::SpatialVertexModel) = length(model.beta_N)
 has_shared(model::SpatialVertexModel) = !isempty(model.beta_N)
-
-function check_XN(model::SpatialVertexModel, XN)
-  q = nvar_shared(model)
-  size(XN, 2) == q || throw(DimensionMismatch(
-    "Model has $(q) non-spatial coefficients but XN has $(size(XN, 2)) columns."
-  ))
-  return nothing
-end
 
 function create_vertex_set(
   ::Type{VT},
@@ -144,25 +125,8 @@ function create_model(::Type{VT}, y::Vector{T}, X::Matrix{T}, S::Matrix{T}, tri:
   caches = build_caches(triobs, vertex, penalty, nvar, nchunks)
   return SpatialVertexModel(mesh, triobs, vertex, penalty, caches)
 end
-
-"""
-Check identifiability via Cholesky decomposition.
-In particular, only one of `XN` or `X` may contain an intercept term.
-"""
-function check_design(X, XN)
-  size(XN, 1) == size(X, 1) || throw(DimensionMismatch("XN has $(size(XN, 1)) rows but X has $(size(X, 1))."))
-  isempty(XN) && return nothing
-  G = [X'X X'XN; XN'X XN'XN]
-  if rank(Symmetric(G)) < size(G, 2)
-    throw(ArgumentError(
-      "The joint design [X XN] is rank deficient; non-spatial coefficients are not identifiable. " *
-      "Check that XN does not duplicate columns of X (e.g. an intercept)."
-    ))
-  end
-  return nothing
-end
 #
-# INITIALIZATION HEURISTICS
+# INITIALIZATION: HEURISTICS
 #
 function initialize!(model::SpatialVertexModel)
   # ALD should start from the mean fit
@@ -172,6 +136,94 @@ function initialize!(model::SpatialVertexModel)
   set_param_vertex_coeff!(model, repeat(beta, 1, nvertices(model)))
   _set_phi!(model, 1.0)
   return model
+end
+
+function seed_dispersion!(model::SpatialVertexModel, nchunks)
+  needs_dispersion(model) || return nothing
+  model.caches.xi[] = 0.0 # needed for exact deviance in ALD
+  update_caches!(model; nchunks)
+  update_dispersion!(model, nchunks)
+  return nothing
+end
+#
+# INITIALIZATION: GLOBAL GLM
+#
+function _global_linpred!(eta, T::TriangleObs, theta, p)
+  # η = X θ[1:p] + XN θ[p+1:end] for the rows of one triangle
+  mul!(eta, T.X, view(theta, 1:p))
+  mul!(eta, T.XN, view(theta, p+1:length(theta)), true, true)
+  return eta
+end
+
+"""
+Negative log-likelihood of a single GLM with dispersion 1.
+"""
+struct GlobalGLMObjective{D,L}
+  triobs::Vector{TriangleObs}
+  family::D
+  link::L
+  p::Int
+  eta::Vector{Float64}   # buffer, length = largest triangle
+end
+
+function (f::GlobalGLMObjective)(theta)
+  nll = zero(Float64)
+  for T in f.triobs
+    eta = _global_linpred!(view(f.eta, eachindex(T.y)), T, theta, f.p)
+    for (i, y) in enumerate(T.y)
+      mu = meanfun(f.link, eta[i])
+      nll -= GLMUtilities.loglik(f.family, f.link, y, eta[i], mu, one(Float64), zero(Float64))
+    end
+  end
+  return nll
+end
+
+"""
+    global_glm_coefficients(triobs, family, link; maxiter = 50, tol = 1e-8, backtrack = 10)
+
+Fit one GLM of `y` on `[X XN]` across all triangles by Fisher scoring.
+Streams over `triobs` to avoid data duplication. Returns `(beta, beta_N)`.
+"""
+function global_glm_coefficients(triobs::Vector{TriangleObs}, family, link;
+  maxiter::Int = 50,
+  tol::Real = 1e-8,
+  backtrack::Int = 10,
+  )
+  #
+  p, q = size(first(triobs).X, 2), size(first(triobs).XN, 2)
+  m = p + q
+  theta, theta_new = zeros(m), zeros(m)
+  ∇, H, Δ, xt = zeros(m), zeros(m, m), zeros(m), zeros(m)
+  f = GlobalGLMObjective(triobs, family, link, p, zeros(maximum(T -> length(T.y), triobs)))
+
+  nll = f(theta)
+  converged = false
+  for _ in 1:maxiter
+    fill!(∇, 0); fill!(H, 0)
+    for T in triobs
+      eta = _global_linpred!(view(f.eta, eachindex(T.y)), T, theta, p)
+      for (i, y) in enumerate(T.y)
+        mu = meanfun(link, eta[i])
+        d, r = irls_pair(family, link, y, eta[i], mu, zero(mu))
+        copyto!(xt, 1, view(T.X, i, :), 1, p)
+        copyto!(xt, p+1, view(T.XN, i, :), 1, q)
+        BLAS.axpy!(-d*r, xt, ∇)        # gradient of the negative log-likelihood
+        BLAS.syr!('U', d, xt, H)       # Fisher information (upper triangle)
+      end
+    end
+    solve_spd!(Δ, H, ∇; check = false) || throw(ArgumentError(
+      "Could not fit the starting GLM: its information matrix is singular. " *
+      "Check X and XN for collinear columns, or, for Bernoulli, for separated data."))
+    t = linesearch!(f, theta_new, theta, Δ, backtrack)
+    iszero(t) && break  # no decrease along the scoring direction
+    nll_new = f(theta_new)
+    copyto!(theta, theta_new)
+    converged = abs(nll - nll_new) <= tol * (1 + abs(nll))
+    nll = nll_new
+    converged && break
+  end
+  converged || @warn "Global GLM initialization did not converge; continuing from the last iterate."
+  return theta[1:p], theta[p+1:end]
 end
 #
 # ITERATION
@@ -288,22 +340,6 @@ function eval_loss(triobs::Vector{TriangleObs}, caches;
     c
   end
   return -logl
-end
-
-"""
-    locate_barycentric!(alpha, V, mesh, s; kwargs...)
-
-Enclosing triangle of `s` and its clamped barycentric coordinates, written to `alpha`.
-`V` is a 2×3 buffer for the triangle's vertex locations; `kwargs` go to `locate`.
-"""
-@inline function locate_barycentric!(alpha, V, mesh, s; kwargs...)
-  j, k, l = locate(mesh, s; kwargs...)
-  for (col, t) in enumerate((j, k, l)), row in 1:2
-    V[row, col] = mesh.loc[t][row]
-  end
-  barycentric!(alpha, s, V)
-  clamp_barycentric!(alpha)
-  return j, k, l
 end
 #
 # REPORTING & SCORING (EXACT LOG-LIKELIHOOD)
@@ -452,8 +488,10 @@ end
 """
 One MM step for every vertex coefficient vector `βⱼ`, in parallel.
 
-Returns `(nfail, dmax)`: the number of failed line searches (those `βⱼ` are unchanged) and the
-largest Newton decrement over vertices.
+Requires caches anchored at the current parameters. Updates to each vertex are
+carried out by minimizing a vertex-specific surrogate function.
+
+Returns `(nfail, dmax)`: the number of failed line searches (those `βⱼ` are unchanged) and the largest Newton decrement over vertices.
 """
 function update_coefficients!(model, nchunks, opt)
   # helper function to:
@@ -499,42 +537,17 @@ function update_coefficients!(model, nchunks, opt)
   return nfail, dmax
 end
 
-function update_dispersion!(model, nchunks)
-  add_tuple(x, y) = x .+ y
-  workitr = ChannelLike(eachvertex(model))
-  a, b = @tasks for i in 1:nchunks
-    @set begin
-      chunking = false
-      reducer = add_tuple
-      init = (0.0, 0.0)
-      outputtype = Tuple{Float64,Float64}
-    end
-    local a = 0.0
-    local b = 0.0
-    for v in workitr
-      aj, bj = local_deviance(v, model.triobs, model.caches)
-      a += aj
-      b += bj
-    end
-    (a, b) # return value for reduction
-  end
-
-  phi = 2 * dispersion_exponent(get_family(model)) * a / b
-  isfinite(phi) && phi > 0 || throw(DomainError(phi,
-    "The dispersion update failed."))
-  _set_phi!(model, phi)
-
-  return nothing
-end
-
 """
     update_shared_coefficients!(model, nchunks, opt)
 
 One MM step for the shared coefficients `beta_N` with every `beta_j` fixed.
 
-Requires caches anchored at the current `(B, beta_N)`. Minimizes the surrogate
-`-∑ⱼ ∑ᵢ zᵢⱼ log f(yᵢ | xᵢᵀβⱼ + x_{N,i}ᵀβ_N)` via a Fisher scoring step,
-then refreshes the per-vertex offsets. Caches must be updated afterwards.
+Requires caches anchored at the current parameters. Minimizes the surrogate
+`-∑ⱼ ∑ᵢ zᵢⱼ log f(yᵢ | xᵢᵀβⱼ + x_{N,i}ᵀβ_N)` via a Fisher scoring step, then
+refreshes the per-vertex offsets. Caches must be updated afterwards.
+
+Returns `(nfail, dec)`: the number of failed line searches and the Newton
+decrement of the shared surrogate.
 """
 function update_shared_coefficients!(model, nchunks, opt)
   has_shared(model) || return (0, 0.0)
@@ -569,16 +582,33 @@ function update_shared_coefficients!(model, nchunks, opt)
   return Int(iszero(t)), dec
 end
 
-function mm_step!(g, βnew, β, Δ, backtrack, do_linesearch)
-  do_linesearch && return linesearch!(g, βnew, β, Δ, backtrack)
-  @. βnew = β - Δ
-  return 1.0
-end
+"""
+Updates the inverse dispersion parameter `phi`.
+"""
+function update_dispersion!(model, nchunks)
+  add_tuple(x, y) = x .+ y
+  workitr = ChannelLike(eachvertex(model))
+  a, b = @tasks for i in 1:nchunks
+    @set begin
+      chunking = false
+      reducer = add_tuple
+      init = (0.0, 0.0)
+      outputtype = Tuple{Float64,Float64}
+    end
+    local a = 0.0
+    local b = 0.0
+    for v in workitr
+      aj, bj = local_deviance(v, model.triobs, model.caches)
+      a += aj
+      b += bj
+    end
+    (a, b) # return value for reduction
+  end
 
-function seed_dispersion!(model::SpatialVertexModel, nchunks)
-  needs_dispersion(model) || return nothing
-  model.caches.xi[] = 0.0 # needed for exact deviance in ALD
-  update_caches!(model; nchunks)
-  update_dispersion!(model, nchunks)
+  phi = 2 * dispersion_exponent(get_family(model)) * a / b
+  isfinite(phi) && phi > 0 || throw(DomainError(phi,
+    "The dispersion update failed."))
+  _set_phi!(model, phi)
+
   return nothing
 end
