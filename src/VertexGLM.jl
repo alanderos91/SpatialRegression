@@ -9,14 +9,12 @@ struct VertexGLM{D <: UnivariateDistribution, L <: Link} <: AbstractVertexModel
   nvar::Int                   # number of variables + intercept 
   family::D                   # distribution
   link::L                     # link function, g(μ) = η
-  d::Vector{Float64}          # IRLS weights, determined by GLM + mixture coefficients
   beta::Vector{Float64}       # coefficients, β
   beta_new::Vector{Float64}   # proposed update
   eta::Vector{Float64}        # linear predictor, η = xᵀβ + x_Nᵀβ_N
   mu::Vector{Float64}         # mean parameter vector, μ = g⁻¹(η)
   offset::Vector{Float64}     # contribution of shared coefficients, x_Nᵀβ_N
-  workres::Vector{Float64}    # working residuals, (y - μ) g'(μ)
-  dispersion::Float64         # inverse dispersion ϕ (internal)
+  dispersion::Float64         # inverse dispersion ϕ (global, internal)
 end
 
 # convenience accessors to hide implementation details
@@ -35,18 +33,16 @@ function create_vertex(::Type{VertexGLM{D,L}}, index, part, triangles, neighbors
   link::L   = IdentityLink(),
   ) where {D <: UnivariateDistribution, L <: Link}
   #
-  d = zeros(nobs)
   beta = zeros(nvar)
   beta_new = similar(beta)
   eta = zeros(nobs)
   mu = zeros(nobs)
   offset = zeros(nobs)
-  workres = zeros(nobs)
   dispersion = 1.0
   return VertexGLM(
     index, part, triangles, neighbors, weights,
-    nobs, nvar, family, link, d, beta, beta_new,
-    eta, mu, offset, workres, dispersion
+    nobs, nvar, family, link, beta, beta_new,
+    eta, mu, offset, dispersion
   )
 end
 #
@@ -104,23 +100,8 @@ end
 #
 #
 # Per-pair kernels, dispatched on family. Each (i, j) pair is observation i
-# paired with component (vertex) j; `zweight` is z_ij at the anchor.
+# paired with component (vertex) j; `z` is z_ij at the anchor.
 #
-
-"""
-    irls_pair(family, link, y, eta, mu, zweight, xi) -> (d, r)
-
-IRLS weight `d` (including `zweight`) and working residual `r` for one pair, evaluated
-at the anchor `(eta, mu)`. The gradient of the surrogate w.r.t. η is `-d * r * dispfun(family, φ)`.
-`xi` is only used by the smoothed ALD kernel.
-"""
-function irls_pair(family, link, y, eta, mu, zweight, xi)
-  dμdη = meanderiv(link, eta)
-  r = (y - mu) / dμdη
-  d = zweight * stable_irls_weight(family, link, eta, mu, dμdη)
-  return d, r
-end
-
 """
     surrogate_logf(family, link, y, eta, mu_anchor, phi, xi)
 
@@ -129,53 +110,31 @@ Log-density term used in the surrogate for one pair at linear predictor `eta`.
 """
 function surrogate_logf(family, link, y, eta, mu_anchor, phi, xi)
   mu = meanfun(link, eta)
-  return GLMUtilities.logpdf(y, mu, phi, eta, family, link)
+  return GLMUtilities.loglik(family, link, y, eta, mu, phi, xi)
 end
 
-# z * log f + z * (log α - log z), dropping pairs with negligible weight
-surrogate_term(zweight, alpha_t, logf) = zweight < eps() ? zero(zweight) : zweight * logf + zweight * (log(alpha_t) + log(inv(zweight)))
+_dot_(x, beta) = length(beta) == 1 ? x[1]*beta[1] : dot(x, beta)
 
-_dot_(x, beta) = length(beta) > 1 ? dot(x, beta) : x[1]*beta[1]
-
-"""
-Evaluate `-∑ᵢ zᵢⱼ log f(yᵢ | ηᵢⱼ) + const` over observations incident to vertex `v`,
-where `etafun(T, i, idx)` returns ηᵢⱼ for row `i` of triangle `T` (vertex-local index `idx`).
-"""
-function _eval_loss_surrogate_(etafun::F, v::VertexGLM, triobs::Vector{TriangleObs}, caches, xi) where F
-  cache = caches.logf
-  logl = zero(Float64)
-  phi = v.dispersion
-  j, family, link = v.index, v.family, v.link
-  for ((triidx, T), idxrange) in zip(eachtriobs(triobs, v), v.part)
-    t = get_triangle_vertices(T, j)
-    Fₜ = cache[triidx]
-    for (i, idx) in zip(eachobsindex(T), idxrange)
-      alpha = @get_triple T.A i
-      logf = @get_triple Fₜ i
-
-      # Evaluate log-likelihood term at the candidate point
-      eta = etafun(T, i, idx)
-      logfⱼ = surrogate_logf(family, link, T.y[i], eta, v.mu[idx], phi, xi)
-
-      # Evaluate terms dependent on the anchor point
-      zweight = stable_convex_weight(t, alpha, logf, pivot(alpha, logf))
-      logl += surrogate_term(zweight, alpha[t], logfⱼ)
-    end
+function _eval_loss_surrogate_(etafun::F, v::VertexGLM, triobs, caches) where F
+  family, link, phi, xi = v.family, v.link, v.dispersion, caches.xi[]
+  logl = foldl_mixtures(0.0, v, triobs, caches) do acc, T, i, idx, z
+    eta = etafun(T, i, idx)
+    acc + z * surrogate_logf(family, link, T.y[i], eta, v.mu[idx], phi, xi)
   end
   return -logl
 end
 
 # Surrogate in βⱼ, with β_N fixed (enters through v.offset)
-function eval_loss_surrogate(beta::Vector, v::VertexGLM, triobs::Vector{TriangleObs}, caches, xi)
-  _eval_loss_surrogate_(v, triobs, caches, xi) do T, i, idx
-    _dot_(view(T.X, i, :), beta) + v.offset[idx]
+function eval_loss_surrogate(beta, v, triobs, caches)
+  _eval_loss_surrogate_(v, triobs, caches) do T, i, idx
+    _dot_(view(T.X, i, :), beta) + v.offset[idx] # etafun
   end
 end
 
 # Surrogate in β_N, with βⱼ fixed at the anchor
-function eval_loss_surrogate_shared(beta_N::Vector, v::VertexGLM, triobs::Vector{TriangleObs}, caches, xi)
-  _eval_loss_surrogate_(v, triobs, caches, xi) do T, i, idx
-    _dot_(view(T.X, i, :), v.beta) + dot(view(T.XN, i, :), beta_N)
+function eval_loss_surrogate_shared(beta_N, v, triobs, caches)
+  _eval_loss_surrogate_(v, triobs, caches) do T, i, idx
+    v.eta[idx] - v.offset[idx] + dot(view(T.XN, i, :), beta_N)   # xᵀβⱼ is fixed here; reuse it
   end
 end
 #
@@ -205,7 +164,7 @@ function (f::GlobalGLMObjective)(theta)
     eta = _global_linpred!(view(f.eta, eachindex(T.y)), T, theta, f.p)
     for (i, y) in enumerate(T.y)
       mu = meanfun(f.link, eta[i])
-      nll -= GLMUtilities.logpdf(y, mu, one(Float64), eta[i], f.family, f.link)
+      nll -= GLMUtilities.loglik(f.family, f.link, y, eta[i], mu, one(Float64), zero(Float64))
     end
   end
   return nll
@@ -237,20 +196,18 @@ function global_glm_coefficients(triobs::Vector{TriangleObs}, family, link;
       eta = _global_linpred!(view(f.eta, eachindex(T.y)), T, theta, p)
       for (i, y) in enumerate(T.y)
         mu = meanfun(link, eta[i])
-        d, r = irls_pair(family, link, y, eta[i], mu, one(Float64), one(Float64))
+        d, r = irls_pair(family, link, y, eta[i], mu, zero(mu))
         copyto!(xt, 1, view(T.X, i, :), 1, p)
         copyto!(xt, p+1, view(T.XN, i, :), 1, q)
         BLAS.axpy!(-d*r, xt, ∇)        # gradient of the negative log-likelihood
         BLAS.syr!('U', d, xt, H)       # Fisher information (upper triangle)
       end
     end
-    C = cholesky!(Symmetric(H, :U); check = false)
-    issuccess(C) || throw(ArgumentError(
+    solve_spd!(Δ, H, ∇; check = false) || throw(ArgumentError(
       "Could not fit the starting GLM: its information matrix is singular. " *
       "Check X and XN for collinear columns, or, for Bernoulli, for separated data."))
-    ldiv!(Δ, C, ∇)
     t = linesearch!(f, theta_new, theta, Δ, backtrack)
-    iszero(t) && break                  # no decrease along the scoring direction
+    iszero(t) && break  # no decrease along the scoring direction
     nll_new = f(theta_new)
     copyto!(theta, theta_new)
     converged = abs(nll - nll_new) <= tol * (1 + abs(nll))
@@ -261,114 +218,98 @@ function global_glm_coefficients(triobs::Vector{TriangleObs}, family, link;
   return theta[1:p], theta[p+1:end]
 end
 
-function mm_update_coef!(penalty::AbstractPenalty, g::CoefficientSurrogate, v::VertexGLM, triobs::Vector{TriangleObs}, workspace, caches)
-  # Setup local variables to match notation
-  family = v.family
-  link = v.link
-  Γ = caches.gamma[v.index]
-  d = v.d
-  r = v.workres
-  η = v.eta
-  μ = v.mu
-  w = v.weights
-  ∇L, ∇²L, Δ = workspace
-
-  fill!(∇L, 0); fill!(∇²L, 0)
-  itr = zip(eachtriobs(triobs, v), v.part)
-  phi = v.dispersion
-  xi = caches.xi[]
-
-  # Update the coefficients using IRWLS
-  for ((triidx, T), idxrange) in itr
-    y, X, A, t = T.y, T.X, T.A, get_triangle_vertices(T, v.index)
-    F = caches.logf[triidx]
-    for (i, idx) in zip(eachobsindex(T), idxrange)
-      x = view(X, i, :)
-      alpha = @get_triple A i
-      logf = @get_triple F i
-      zweight = stable_convex_weight(t, alpha, logf, pivot(alpha, logf))
-      d[idx], r[idx] = irls_pair(family, link, y[i], η[idx], μ[idx], zweight, xi)
-      if iszero(zweight)
-          d[idx] = one(zweight)
-          r[idx] = zero(zweight)
-      end
-
-      # Evaluate gradient + Hessian
-      if v.nvar > 1
-        BLAS.axpy!(-d[idx]*r[idx] * dispfun(family, phi), x, ∇L)
-        BLAS.syr!('U', d[idx] * dispfun(family, phi), x, ∇²L)
-      else
-        ∇L[1] = ∇L[1] - d[idx]*r[idx] * dispfun(family, phi) * x[1]
-        ∇²L[1] = ∇²L[1] + d[idx] * dispfun(family, phi) * x[1]*x[1]
-      end
-    end
-  end
-  accumulate_penalty_derivs!(penalty, ∇L, ∇²L, v, Γ, g.opt.lambda)
-  if v.nvar > 1
-    H = Symmetric(∇²L, :U)
-    ldiv!(Δ, cholesky!(H), ∇L)
-  else
-    Δ[1] = ∇L[1] / ∇²L[1]
-  end
-  dec = dot(∇L, Δ) / 2   # Newton decrement: decrease of the local surrogate predicted by the full step
-  t = linesearch!(g, v.beta_new, v.beta, Δ, g.opt.backtrack)
-  return v, t, dec
+function irls_pair(family::UnivariateDistribution, link::Link, y, eta, mu, xi)
+  dμdη = meanderiv(link, eta)
+  r = (y - mu) / dμdη
+  d = stable_irls_weight(family, link, mu, dμdη)
+  return d, r
 end
 
-"""
-Add vertex `v`'s contribution to the gradient `∇` and (upper triangle of) Fisher information `H`
-of the shared-coefficient surrogate, evaluated at the anchor stored in `v.eta`, `v.mu`, and `caches`.
-
-Unlike `mm_update_coef!`, pairs with zero weight contribute nothing (no `d = 1` substitution).
-"""
-function accumulate_shared_derivs!(∇, H, v::VertexGLM, triobs::Vector{TriangleObs}, caches, xi)
-  family, link = v.family, v.link
-  c = dispfun(family, v.dispersion)
-  for ((triidx, T), idxrange) in zip(eachtriobs(triobs, v), v.part)
-    t = get_triangle_vertices(T, v.index)
-    F = caches.logf[triidx]
-    for (i, idx) in zip(eachobsindex(T), idxrange)
-      alpha = @get_triple T.A i
-      logf = @get_triple F i
-      zweight = stable_convex_weight(t, alpha, logf, pivot(alpha, logf))
-      iszero(zweight) && continue
-      d, r = irls_pair(family, link, T.y[i], v.eta[idx], v.mu[idx], zweight, xi)
-      XN = view(T.XN, i, :)
-      BLAS.axpy!(-d*r*c, XN, ∇)
-      BLAS.syr!('U', d*c, XN, H)
-    end
+@inline function rank1_update!(∇, H, x, g, h)
+  if length(x) == 1
+    @inbounds ∇[1] += g * x[1]
+    @inbounds H[1] += h * x[1] * x[1]
+  else
+    BLAS.axpy!(g, x, ∇)
+    BLAS.syr!('U', h, x, H)
   end
   return nothing
 end
 
-function local_deviance(::UnivariateDistribution, v::VertexGLM, triobs::Vector{TriangleObs}, caches)
-  error("local_deviance() not implemented for the $(v.family) case.")
+@inline function solve_spd!(Δ, H, ∇; check::Bool = true)
+  if length(∇) == 1
+    h = @inbounds H[1]
+    if !(h > zero(h)) # also catches NaN
+      check && throw(PosDefException(1))
+      return false
+    end
+    @inbounds Δ[1] = ∇[1] / h
+    return true
+  end
+  # general case
+  C = cholesky!(Symmetric(H, :U); check = false)
+  if !issuccess(C)
+    check && throw(PosDefException(C.info))
+    return false
+  end
+  ldiv!(Δ, C, ∇)
+  return true
+end
+
+function accumulate_irls!(row::R, ∇, H, v::VertexGLM, triobs, caches) where R
+  family, link, phi, xi = v.family, v.link, v.dispersion, caches.xi[]
+  foreach_mixture(v, triobs, caches) do T, i, idx, z
+    d, r = irls_pair(family, link, T.y[i], v.eta[idx], v.mu[idx], xi)
+    rank1_update!(∇, H, row(T, i), -z * d * r * phi, z * d * phi)
+  end
+  return nothing
+end
+
+function mm_update_coef!(
+    penalty::AbstractPenalty,
+    g::CoefficientSurrogate,
+    v::VertexGLM,
+    triobs::Vector{TriangleObs},
+    workspace,
+    caches
+  )
+  # Setup local variables to match notation
+  Γ = caches.gamma[v.index]
+  ∇L, ∇²L, Δ = workspace
+  do_linesearch = needs_linesearch(get_family(v), get_link(v))
+
+  fill!(∇L, 0); fill!(∇²L, 0)
+  accumulate_irls!(∇L, ∇²L, v, triobs, caches) do T, i
+    view(T.X, i, :)
+  end
+  accumulate_penalty_derivs!(penalty, ∇L, ∇²L, v, Γ, g.opt.lambda)
+  solve_spd!(Δ, ∇²L, ∇L)
+  dec = _dot_(∇L, Δ) / 2
+  t = mm_step!(g, v.beta_new, v.beta, Δ, g.opt.backtrack, do_linesearch)
+
+  return v, t, dec
+end
+
+function accumulate_shared_derivs!(∇, H, v::VertexGLM, triobs::Vector{TriangleObs}, caches)
+  accumulate_irls!(∇, H, v, triobs, caches) do T, i
+    view(T.XN, i, :)
+  end
+  return nothing
 end
 
 """
 Vertex `v`'s contribution `(∑ zᵢⱼ, ∑ zᵢⱼ Dᵢⱼ)` to the dispersion update, with
-`Dᵢⱼ = pair_deviance(family, yᵢ, μᵢⱼ, ξ)` at the anchor. `update_dispersion!` reduces the
-sums across vertices as `a / b`.
+`Dᵢⱼ = deviance(family, yᵢ, μᵢⱼ, ξ)` at the anchor. `update_dispersion!` reduces
+the sums across vertices as `2 κ * a / b`, where κ is the dispersion exponent.
 """
-function local_deviance(family::Union{Normal,ALD}, v::VertexGLM, triobs::Vector{TriangleObs}, caches)
-  mu = v.mu
-  xi = caches.xi[]
-  n_j = dev = zero(eltype(v.beta))
-  for ((triidx, T), idxrange) in zip(eachtriobs(triobs, v), v.part)
-    y, A, t = T.y, T.A, get_triangle_vertices(T, v.index)
-    F = caches.logf[triidx]
-    for (i, idx) in zip(eachobsindex(T), idxrange)
-      alpha = @get_triple A i
-      logf = @get_triple F i
-      zweight = stable_convex_weight(t, alpha, logf, pivot(alpha, logf))
-      dev += zweight * pair_deviance(family, y[i], mu[idx], xi)
-      n_j += zweight
-    end
+function local_deviance(v::VertexGLM, triobs::Vector{TriangleObs}, caches)
+  family, mu, xi = get_family(v), v.mu, caches.xi[]
+  foldl_mixtures((0.0, 0.0), v, triobs, caches) do (n, dev), T, i, idx, z
+    n_new = n + z
+    dev_new = dev + z * GLMUtilities.deviance(family, T.y[i], mu[idx], xi)
+    return (n_new, dev_new)
   end
-  return n_j, dev
 end
-
-@inline pair_deviance(family::Normal, y, mu, xi) = deviance(family, y, mu)
 
 """
     fitmodel(VertexGLM, y, X, S, tri; family, link, lambda, XN, penalty, maxiter, tol, kwargs...)
@@ -407,23 +348,26 @@ function fitmodel(::Type{VertexGLM}, yfull, Xfull, Sfull, tri;
   model = create_model(VT, yfull, Xfull, Sfull, tri; XN, nchunks, family, link, kwargs...)
   initialize!(model)
 
-  opt = (; lambda, backtrack, verbose, nchunks, smooth_max, smooth_min, smooth_itr, smooth_rtol)
-  iter, model, nlogl = _fitmodel_loop_(model, maxiter, tol, opt)
+  opt = (; lambda, backtrack, verbose, smooth_max, smooth_min, smooth_itr, smooth_rtol)
+  iter, model, nlogl = _fitmodel_loop_(model, maxiter, tol, nchunks, opt)
   model.state.converged || @warn "The fit did not converge in $(maxiter) iterations." tol
   model.state.lsfailure > 0 && @warn "The line search failed $(model.state.lsfailure) times; those updates were skipped." backtrack
   return (; iterations = iter, model, negloglik = nlogl, converged = model.state.converged)
 end
 
-function _fitmodel_loop_(model::SpatialVertexModel{V}, maxiter, tol, opt) where V <: VertexGLM
+function _fitmodel_loop_(model::SpatialVertexModel{V}, maxiter, tol, nchunks, opt) where V <: VertexGLM
   # unpacking + convenient definitions
-  lambda, verbose, nchunks = opt.lambda, opt.verbose, opt.nchunks
+  length(model.caches.workspace) == nchunks || 
+    throw(ArgumentError("Model workspace size does not match `nchunks`. Something has gone wrong."))
+  lambda, verbose = opt.lambda, opt.verbose
   update_phi = needs_dispersion(get_family(model))
   f = model
 
-  # For ALD the objective is the Moreau-smoothed likelihood at the current level ξ.
-  # ξ is fixed within an iteration, so each MM step must decrease that objective.
-  # When ξ changes between iterations the objective changes too: re-evaluate it as the new
-  # baseline and reset the convergence test. Other families never change ξ.
+  # ALD: objective is the Moreau-smoothed likelihood at the current level ξ.
+  # ξ is fixed within an iteration and may change between iterations.
+  # Other families never change ξ so that init_smoothing() and update_smoothing
+  # do nothing.
+  seed_dispersion!(model, nchunks)
   init_smoothing!(model, opt)
   update_caches!(model; nchunks)
 
@@ -439,19 +383,19 @@ function _fitmodel_loop_(model::SpatialVertexModel{V}, maxiter, tol, opt) where 
     iter += 1
 
     # Visit each vertex once to update local regression coefficients
-    nfail_iter, dmax = update_coefficients!(model, opt, nchunks)
+    nfail_iter, dmax = update_coefficients!(model, nchunks, opt)
 
-    # Re-anchor, then update shared coefficients with every βⱼ fixed
+    # Re-anchor then update shared coefficients with every βⱼ fixed
     if has_shared(model)
       update_caches!(model; nchunks)
-      nfail_N, dec_N = update_shared_coefficients!(model, opt, nchunks)
+      nfail_N, dec_N = update_shared_coefficients!(model, nchunks, opt)
       nfail_iter += nfail_N
       dmax = max(dmax, dec_N)
     end
 
     # Visit each vertex once to update auxiliary parameters
     update_phi && update_caches!(model; nchunks)
-    update_phi && update_dispersion!(model, opt, nchunks)
+    update_phi && update_dispersion!(model, nchunks)
 
     # Synchronize algorithm state and evaluate current model
     update_caches!(model; nchunks)
@@ -463,7 +407,7 @@ function _fitmodel_loop_(model::SpatialVertexModel{V}, maxiter, tol, opt) where 
     converged = dmax <= tol
     nfail += nfail_iter
 
-    # A new smoothing level defines a new objective: re-baseline
+    # A new smoothing level defines a new objective.
     if update_smoothing!(model, opt, iter)
       update_caches!(model; nchunks)
       nlogl = f(lambda; nchunks)
@@ -472,7 +416,7 @@ function _fitmodel_loop_(model::SpatialVertexModel{V}, maxiter, tol, opt) where 
   end
 
   # Report the negative log-likelihood without penalty (exact pinball for ALD)
-  nlogl = report_negloglik(model, nchunks)
+  nlogl = eval_negloglik(model; nchunks)
 
   # Reflect updated state in model
   model = Accessors.@set model.state = FittedState(true, converged, lambda, nfail, dmax)
@@ -499,8 +443,7 @@ Returns a named tuple with
   `grid_lambda` and one column per fold;
 - `cv_scores`: mean validation score for each entry of the returned `grid_lambda`;
 - `best_lambda`, `best_lambda_index`, `best_score`: the minimizer of `cv_scores`;
-- `niter_tra`, `nlogl_tra`, `conv_tra`: iterations, training negative log-likelihood and
-  convergence flag of each fit;
+- `niter_tra`, `conv_tra`: iterations and convergence flag of each fit;
 - `idx_cv`, `idx_tes`, and timings.
 """
 function cv(::Type{VertexGLM}, yfull, Xfull, Sfull, tri;
@@ -549,7 +492,6 @@ function cv(::Type{VertexGLM}, yfull, Xfull, Sfull, tri;
   score_tes = zeros(nvals, nfolds)
 
   niter_tra = zeros(Int, nvals, nfolds)
-  nlogl_tra = zeros(nvals, nfolds)
   conv_tra  = falses(nvals, nfolds)
 
   times_fit = zeros(nvals, nfolds)
@@ -578,12 +520,11 @@ function cv(::Type{VertexGLM}, yfull, Xfull, Sfull, tri;
     for (i, lambda) in enumerate(itr)
       verbose && println("Fold $(k), lambda = $(round(lambda, sigdigits=4))")
       # fit model with target hyperparameter + other fixed parameters
-      opt = (; lambda, backtrack, verbose=false, nchunks, smooth_max, smooth_min, smooth_itr, smooth_rtol)
-      fitstats = @timed _fitmodel_loop_(model, maxiter, tol, opt)
+      opt = (; lambda, backtrack, verbose=false, smooth_max, smooth_min, smooth_itr, smooth_rtol)
+      fitstats = @timed _fitmodel_loop_(model, maxiter, tol, nchunks, opt)
 
       # record model fit information
       niter_tra[i,k] = fitstats.value[1]
-      nlogl_tra[i,k] = fitstats.value[3]
       conv_tra[i,k]  = fitstats.value[2].state.converged
       times_fit[i,k] = fitstats.time
 
@@ -607,7 +548,7 @@ function cv(::Type{VertexGLM}, yfull, Xfull, Sfull, tri;
     idx_cv, idx_tes, nfolds, train_prop,
     # cross validation results
     score_tra, score_val, score_tes,
-    times_fit, niter_tra, nlogl_tra, conv_tra,
+    times_fit, niter_tra, conv_tra,
     times_tra, times_val, times_tes,
     cv_scores,
     # optimal hyperparameter(s)
@@ -764,25 +705,20 @@ function pit_residuals(m::SpatialVertexModel, y, X, S; XN = zeros(eltype(X), siz
 end
 
 function pit_residuals!(res, m::SpatialVertexModel, y, X, S, buffers; XN = zeros(eltype(X), size(X, 1), 0))
-  @inline function lse_update(m, s, t)
-    t == -Inf && return m, s  # zero-weight / underflowed term
-    t <= m ? (m, s + exp(t - m)) : (t, s * exp(m - t) + one(s))
-  end
   check_XN(m, XN)
   @views for i in axes(X, 1)
-    s = S[:, i]
-    x = X[i, :]
-    h = _assemble_mixture_(x, s, m, buffers, dot(XN[i, :], m.beta_N))
-    mL, sL = -Inf, 0.0
-    mU, sU = -Inf, 0.0
-    for k in 1:3
-      logalpha = log(h.prior.p[k])
-      mL, sL = lse_update(mL, sL, logalpha + Distributions.logcdf(h.components[k], y[i]))
-      mU, sU = lse_update(mU, sU, logalpha + Distributions.logccdf(h.components[k], y[i]))
+    h  = _assemble_mixture_(X[i, :], S[:, i], m, buffers, dot(XN[i, :], m.beta_N))
+    yi = y[i]
+    alpha = ntuple(k -> h.prior.p[k], Val(3))
+    logF  = ntuple(k -> Distributions.logcdf(h.components[k], yi), Val(3))
+    logS  = ntuple(k -> Distributions.logccdf(h.components[k], yi), Val(3))
+    logL = weighted_logsumexp(alpha, logF)
+    logU = weighted_logsumexp(alpha, logS)
+    if logL < logU
+      res[i] = Distributions.invlogcdf(Normal(), logL)
+    else
+      res[i] = Distributions.invlogccdf(Normal(), logU)
     end
-    logL = mL + log(sL)
-    logU = mU + log(sU)
-    res[i] = logL < logU ? Distributions.invlogcdf(Normal(), logL) : Distributions.invlogccdf(Normal(), logU)
   end
   return res
 end
@@ -809,7 +745,7 @@ end
 function __mm_update_mode__(::Type{Normal{T}}, alpha, mu, logf) where T <: Real
   num = den = zero(first(mu))
   for k in 1:3
-    weight = stable_convex_weight(k, alpha, logf, pivot(alpha, logf))
+    weight = stable_convex_weight(k, alpha, logf)
     num += weight * mu[k]
     den += weight # should be 1?
   end

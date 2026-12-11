@@ -1,17 +1,45 @@
+"""
+`FittedState` stores the state of a `SpatialVertexModel`.
+
+- `is_fitted`: Indicates whether `fitmodel` has been called on the model.
+- `converged`: `true` only if tolerance is met within iteration budget.
+- `lambda`: Value of the penalty coefficient.
+- `lsfailure`: Counts the number of linesearch failures.
+- `decrement`: Reports the magnitude of the largest decrement after the last
+   update to model parameters.
+"""
 struct FittedState
   is_fitted::Bool
   converged::Bool
   lambda::Float64
-  lsfailure::Int         # number of linsearch failures
-  decrement::Float64  # largest decrement in the last update
+  lsfailure::Int
+  decrement::Float64
 end
 
-struct SpatialVertexModel{V <: AbstractVertexModel, P <: AbstractPenalty, C, M <: VertexMesh} <: AbstractSpatialModel
+"""
+`SpatialVertexModel` is a coupled collection of local GLM regressions defined
+at the vertices of a `mesh`.
+
+- `mesh`: A `VertexMesh` wrapper for the `Triangulation` of a complex domain.
+- `triobs`: A `Vector` of `TriangleObs` collecting data across mesh triangles.
+- `vertex`: A `Vector` of `AbstractVertexModel` objects.
+- `beta_N`: Shared coefficients for non-spatial covariates.
+- `beta_N_new`: The last proposed update to shared coefficients.
+- `penalty`: A penalty regularizing the GLMs.
+- `caches`: Internal caches for updating a model.
+- `state`: See [`FittedState`](@ref).
+"""
+struct SpatialVertexModel{
+  V <: AbstractVertexModel,
+  P <: AbstractPenalty,
+  C,
+  M <: VertexMesh} <: AbstractSpatialModel
+  #
   mesh::M
   triobs::Vector{TriangleObs}
   vertex::Vector{V}
-  beta_N::Vector{Float64}     # coefficients of non-spatial covariates XN, shared by all vertices
-  beta_N_new::Vector{Float64} # proposed update
+  beta_N::Vector{Float64}
+  beta_N_new::Vector{Float64}
   penalty::P
   caches::C
   state::FittedState
@@ -23,11 +51,22 @@ function SpatialVertexModel(mesh, triobs, vertex, penalty, caches)
   return SpatialVertexModel(mesh, triobs, vertex, zeros(q), zeros(q), penalty, caches, state)
 end
 
+# Overload to forbid unsupported (`family`, `link`) pairs.
 check_family_link(family, link) = nothing
+check_family_link(::ALD, link) = link isa IdentityLink ||
+  throw(ArgumentError("The ALD family supports only the identity link; got $(link)."))
+
+# Trait for toggling linesearch depending on structure of surrogate.
+# This uses an opt-out approach.
+needs_linesearch(::UnivariateDistribution, ::Link) = true
+needs_linesearch(::Normal, ::IdentityLink) = false
+needs_linesearch(::ALD, ::IdentityLink) = false
+
+# Used for Moreau majorization. Defaults to a no-op except the ALD case.
 init_smoothing!(model::SpatialVertexModel, opt) = nothing
 update_smoothing!(model::SpatialVertexModel, opt, iter) = false
-report_negloglik(model::SpatialVertexModel, nchunks) =
-  eval_loss(model.triobs, model.vertex, model.caches; nchunks)  
+
+# Convenience functions
 nvar_shared(model::SpatialVertexModel) = length(model.beta_N)
 has_shared(model::SpatialVertexModel) = !isempty(model.beta_N)
 
@@ -107,8 +146,8 @@ function create_model(::Type{VT}, y::Vector{T}, X::Matrix{T}, S::Matrix{T}, tri:
 end
 
 """
-Check that the joint design `[X XN]` has full column rank, so that `beta_N` is identifiable.
-In particular `XN` must not contain an intercept when `X` does.
+Check identifiability via Cholesky decomposition.
+In particular, only one of `XN` or `X` may contain an intercept term.
 """
 function check_design(X, XN)
   size(XN, 1) == size(X, 1) || throw(DimensionMismatch("XN has $(size(XN, 1)) rows but X has $(size(X, 1))."))
@@ -132,13 +171,6 @@ function initialize!(model::SpatialVertexModel)
   set_param_shared_coeff!(model, beta_N)  # also refreshes offsets
   set_param_vertex_coeff!(model, repeat(beta, 1, nvertices(model)))
   _set_phi!(model, 1.0)
-  # Seed φ from the starting fit
-  if needs_dispersion(model)
-    nchunks = length(model.caches.workspace)
-    model.caches.xi[] = 0.0
-    update_caches!(model; nchunks)
-    update_dispersion!(model, (;), nchunks)
-  end
   return model
 end
 #
@@ -152,14 +184,41 @@ eachtriobs(model::SpatialVertexModel) = eachtriobs(model.triobs)
 eachtriobs(model::SpatialVertexModel, v::AbstractVertexModel) = eachtriobs(model.triobs, v)
 
 eachvertex(model::SpatialVertexModel) = model.vertex
+
+function mixture_weight(T::TriangleObs, F::AbstractVecOrMat, i, t)
+  alpha = @get_triple T.A i
+  logf  = @get_triple F i
+  z = stable_convex_weight(t, alpha, logf)
+  return z < eps() ? zero(z) : z
+end
+
+function foldl_mixtures(op::F, init, v, triobs, caches) where F
+  acc = init
+  for ((triidx, T), idxrange) in zip(eachtriobs(triobs, v), v.part)
+    t = get_triangle_vertices(T, v.index)
+    Fₜ = caches.logf[triidx]
+    for (i, idx) in zip(eachobsindex(T), idxrange)
+      z = mixture_weight(T, Fₜ, i, t)
+      iszero(z) && continue
+      acc = op(acc, T, i, idx, z)
+    end
+  end
+  return acc
+end
+
+# Mutating version: accumulator is `nothing`
+function foreach_mixture(f::F, v, triobs, caches) where F
+  foldl_mixtures(nothing, v, triobs, caches) do _, T, i, idx, z
+    f(T, i, idx, z)
+    return nothing
+  end
+end
 #
 # CACHES
 #
 function init_cache_logf(triobs)
   return Dict(triidx => zeros(3, length(t.y)) for (triidx, t) in TriangleObsIterator(triobs))
 end
-
-@inline cache_logf(family, link, y, eta, mu, phi, xi) = GLMUtilities.logpdf(y, mu, phi, eta, family, link)
 
 function update_cache_logf!(caches, v::AbstractVertexModel, triobs::Vector{TriangleObs})
   cache = caches.logf
@@ -177,11 +236,12 @@ function update_cache_logf!(caches, v::AbstractVertexModel, triobs::Vector{Trian
     ηₜ .+= view(v.offset, idxrange)   # η = Xβ + XN βN
     @inbounds for (i, idx) in zip(eachindex(logf, y), idxrange)
       μ[idx] = meanfun(link, η[idx])
-      logf[i] = cache_logf(family, link, y[i], η[idx], μ[idx], φ, xi)
+      logf[i] = GLMUtilities.loglik(family, link, y[i], η[idx], μ[idx], φ, xi)
     end
   end
 end
 
+# Used to store 0.5*(βⱼ + βₖ)
 function init_cache_gamma(vertex, nvar)
   return [zeros(nvar, length(v.neighbors)) for v in vertex]
 end
@@ -200,12 +260,15 @@ end
 # LOSS
 #
 function (f::SpatialVertexModel)(lambda; kwargs...)
-  loss = eval_loss(f.triobs, f.vertex, f.caches; kwargs...)
+  loss = eval_loss(f.triobs, f.caches; kwargs...)
   penalty1 = eval_penalty(f.penalty, f.vertex)
   return loss + lambda*penalty1
 end
 
-function eval_loss(triobs::Vector{TriangleObs}, ::Vector{<:AbstractVertexModel}, caches; nchunks::Int = Threads.nthreads(), kwargs...)
+function eval_loss(triobs::Vector{TriangleObs}, caches;
+    nchunks::Int = Threads.nthreads()
+  )
+  #
   cache = caches.logf
   logl = @tasks for T in triobs
     @set begin
@@ -219,41 +282,12 @@ function eval_loss(triobs::Vector{TriangleObs}, ::Vector{<:AbstractVertexModel},
     for i in eachobsindex(T)
       alpha = @get_triple T.A i
       logf = @get_triple F i
-      tmp = weighted_logsumexp(alpha, logf, pivot(alpha, logf))
+      tmp = weighted_logsumexp(alpha, logf)
       c += tmp
     end
     c
   end
   return -logl
-end
-
-"""
-    vertex_logpdf(model, v, y, x, offset)
-
-Exact log-density of `y` under the component at vertex `v`, with linear predictor
-`xᵀβⱼ + offset`. Uses the family's own `logpdf` (e.g. the unsmoothed pinball loss for ALD),
-so it does not depend on caches or smoothing.
-"""
-@inline function vertex_logpdf(model::SpatialVertexModel, v, y, x, offset)
-  family, link = v.family, v.link
-  phi = needs_dispersion(family) ? v.dispersion : one(v.dispersion)
-  eta = dot(x, v.beta) + offset
-  mu = meanfun(link, eta)
-  return GLMUtilities.logpdf(y, mu, phi, eta, family, link)
-end
-
-"""
-Exact log-density of `y` under the mixture of the components at vertices
-`(j, k, l)` with barycentric weights `alpha`, a 3-tuple.
-"""
-@inline function mixture_logpdf(model::SpatialVertexModel, (j, k, l), alpha, y, x, offset)
-  V = model.vertex
-  logf = (
-    vertex_logpdf(model, V[j], y, x, offset),
-    vertex_logpdf(model, V[k], y, x, offset),
-    vertex_logpdf(model, V[l], y, x, offset),
-  )
-  return weighted_logsumexp(alpha, logf, pivot(alpha, logf))
 end
 
 """
@@ -270,6 +304,37 @@ Enclosing triangle of `s` and its clamped barycentric coordinates, written to `a
   barycentric!(alpha, s, V)
   clamp_barycentric!(alpha)
   return j, k, l
+end
+#
+# REPORTING & SCORING (EXACT LOG-LIKELIHOOD)
+#
+"""
+    vertex_logpdf(v, y, x, offset)
+
+Evaluate the log probability density of `y` under the GLM at vertex `v`, with linear predictor `xᵀβⱼ + offset`.
+"""
+@inline function vertex_logpdf(v::AbstractVertexModel, y, x, offset)
+  family, link = v.family, v.link
+  phi = v.dispersion
+  eta = dot(x, v.beta) + offset
+  mu = meanfun(link, eta)
+  return GLMUtilities.loglik(family, link, y, eta, mu, phi, zero(phi))
+end
+
+"""
+Evaluate the log probability density of `y` under the GLM mixture at triangle
+`(j, k, l)` with barycentric weights `alpha`.
+"""
+@inline function mixture_logpdf(vertex::AbstractVector{<:AbstractVertexModel},
+  (j, k, l), alpha::NTuple{3}, y, x, offset
+  )
+  #
+  logf = (
+    vertex_logpdf(vertex[j], y, x, offset),
+    vertex_logpdf(vertex[k], y, x, offset),
+    vertex_logpdf(vertex[l], y, x, offset),
+  )
+  return weighted_logsumexp(alpha, logf)
 end
 
 """
@@ -291,13 +356,13 @@ function eval_negloglik(model::SpatialVertexModel; nchunks::Int = Threads.nthrea
       outputtype = Float64
     end
     local c = zero(Float64)
-    for i in eachobsindex(T)
-      x = view(T.X, i, :)
-      offset = dot(view(T.XN, i, :), beta_N)
+    @views for i in eachobsindex(T)
+      x = T.X[i, :]
+      offset = _dot_(T.XN[i, :], beta_N)
       alpha = @get_triple T.A i
-      c += mixture_logpdf(model, T.triangle, alpha, T.y[i], x, offset)
+      c += mixture_logpdf(model.vertex, T.triangle, alpha, T.y[i], x, offset)
     end
-    c
+    return c
   end
   return -logl
 end
@@ -322,13 +387,14 @@ function eval_negloglik(model::SpatialVertexModel, y, X, S;
       outputtype = Float64
     end
     local c = zero(Float64)
-    local alpha = zeros(Float64, 3)
+    local a = zeros(Float64, 3)
     local V = zeros(Float64, 2, 3)
     @views for i in idxset
-      tri = locate_barycentric!(alpha, V, mesh, S[:, i])
-      a = (alpha[1], alpha[2], alpha[3])
-      offset = dot(XN[i, :], beta_N)
-      c += mixture_logpdf(model, tri, a, y[i], X[i, :], offset)
+      tri = locate_barycentric!(a, V, mesh, S[:, i])
+      x = X[i, :]
+      offset = _dot_(XN[i, :], beta_N)
+      alpha = (a[1], a[2], a[3])
+      c += mixture_logpdf(model.vertex, tri, alpha, y[i], x, offset)
     end
     return c
   end
@@ -348,30 +414,35 @@ function (g::CoefficientSurrogate)(beta)
   caches = model.caches
   j = g.index
   v = model.vertex[j]
-  loss = eval_loss_surrogate(beta, v, model.triobs, caches, caches.xi[])
+  loss = eval_loss_surrogate(beta, v, model.triobs, caches)
   penalty1 = eval_penalty_surrogate(model.penalty, beta, v.weights, caches.gamma[j], v.beta)
   return loss + g.opt.lambda*penalty1
 end
 
 """
-Surrogate for the shared coefficients `beta_N`, with every vertex coefficient `beta_j`
-held fixed at the current anchor. The penalty does not involve `beta_N`, so it is omitted.
+Surrogate for the shared coefficients `beta_N`.
+
+Every other model parameter, including the vertex coefficients, are held fixed.
 """
 struct SharedSurrogate{MOD <: SpatialVertexModel, NT}
   model::MOD
+  nchunks::Int
   opt::NT
 end
 
 function (g::SharedSurrogate)(beta_N)
   model = g.model
-  xi = model.caches.xi[]
   loss = @tasks for v in eachvertex(model)
     @set begin
-      ntasks = g.opt.nchunks
+      ntasks = g.nchunks
       reducer = +
       outputtype = Float64
     end
-    isempty(v.triangles) ? zero(Float64) : eval_loss_surrogate_shared(beta_N, v, model.triobs, model.caches, xi)
+    if isempty(v.triangles)
+      zero(Float64)
+    else
+      eval_loss_surrogate_shared(beta_N, v, model.triobs, model.caches) |> Float64
+    end
   end
   return loss
 end
@@ -384,7 +455,7 @@ One MM step for every vertex coefficient vector `βⱼ`, in parallel.
 Returns `(nfail, dmax)`: the number of failed line searches (those `βⱼ` are unchanged) and the
 largest Newton decrement over vertices.
 """
-function update_coefficients!(model, opt, nchunks)
+function update_coefficients!(model, nchunks, opt)
   # helper function to:
   #   1: accumulate linesearch failures
   #   2: compute the largest decrement
@@ -428,7 +499,7 @@ function update_coefficients!(model, opt, nchunks)
   return nfail, dmax
 end
 
-function update_dispersion!(model, opt, nchunks)
+function update_dispersion!(model, nchunks)
   add_tuple(x, y) = x .+ y
   workitr = ChannelLike(eachvertex(model))
   a, b = @tasks for i in 1:nchunks
@@ -441,14 +512,14 @@ function update_dispersion!(model, opt, nchunks)
     local a = 0.0
     local b = 0.0
     for v in workitr
-      aj, bj = local_deviance(v.family, v, model.triobs, model.caches)
+      aj, bj = local_deviance(v, model.triobs, model.caches)
       a += aj
       b += bj
     end
     (a, b) # return value for reduction
   end
 
-  phi = a / b
+  phi = 2 * dispersion_exponent(get_family(model)) * a / b
   isfinite(phi) && phi > 0 || throw(DomainError(phi,
     "The dispersion update failed."))
   _set_phi!(model, phi)
@@ -457,20 +528,20 @@ function update_dispersion!(model, opt, nchunks)
 end
 
 """
-    update_shared_coefficients!(model, opt, nchunks)
+    update_shared_coefficients!(model, nchunks, opt)
 
 One MM step for the shared coefficients `beta_N` with every `beta_j` fixed.
 
 Requires caches anchored at the current `(B, beta_N)`. Minimizes the surrogate
-`-∑ⱼ ∑ᵢ zᵢⱼ log f(yᵢ | xᵢᵀβⱼ + x_{N,i}ᵀβ_N)` via a Fisher scoring step with backtracking,
+`-∑ⱼ ∑ᵢ zᵢⱼ log f(yᵢ | xᵢᵀβⱼ + x_{N,i}ᵀβ_N)` via a Fisher scoring step,
 then refreshes the per-vertex offsets. Caches must be updated afterwards.
 """
-function update_shared_coefficients!(model, opt, nchunks)
+function update_shared_coefficients!(model, nchunks, opt)
   has_shared(model) || return (0, 0.0)
   add_pair(a, b) = (a[1] .+ b[1], a[2] .+ b[2])
   q = nvar_shared(model)
-  xi = model.caches.xi[]
   workitr = ChannelLike(eachvertex(model))
+  do_linesearch = needs_linesearch(get_family(model), get_link(model))
 
   ∇L, ∇²L = @safe_blas begin
     @tasks for _ in 1:nchunks
@@ -482,18 +553,32 @@ function update_shared_coefficients!(model, opt, nchunks)
       local ∇ = zeros(q)
       local H = zeros(q, q)
       for v in workitr
-        isempty(v.triangles) || accumulate_shared_derivs!(∇, H, v, model.triobs, model.caches, xi)
+        accumulate_shared_derivs!(∇, H, v, model.triobs, model.caches)
       end
       (∇, H)
     end
   end nchunks=nchunks
 
   Δ = model.caches.workspace_N
-  ldiv!(Δ, cholesky!(Symmetric(∇²L, :U)), ∇L)
+  solve_spd!(Δ, ∇²L, ∇L)
   dec = dot(∇L, Δ) / 2   # Newton decrement of the shared surrogate
-  g = SharedSurrogate(model, opt)
-  t = linesearch!(g, model.beta_N_new, model.beta_N, Δ, opt.backtrack)
+  g = SharedSurrogate(model, nchunks, opt)
+  t = mm_step!(g, model.beta_N_new, model.beta_N, Δ, opt.backtrack, do_linesearch)
   set_param_shared_coeff!(model, model.beta_N_new)
 
   return Int(iszero(t)), dec
+end
+
+function mm_step!(g, βnew, β, Δ, backtrack, do_linesearch)
+  do_linesearch && return linesearch!(g, βnew, β, Δ, backtrack)
+  @. βnew = β - Δ
+  return 1.0
+end
+
+function seed_dispersion!(model::SpatialVertexModel, nchunks)
+  needs_dispersion(model) || return nothing
+  model.caches.xi[] = 0.0 # needed for exact deviance in ALD
+  update_caches!(model; nchunks)
+  update_dispersion!(model, nchunks)
+  return nothing
 end

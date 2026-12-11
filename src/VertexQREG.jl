@@ -1,26 +1,3 @@
-#
-# HELPER FUNCTIONS
-#
-function prox_pinball(r, tau, mu)
-  if r >= mu*tau
-    r - mu*tau
-  elseif -mu*(1-tau) < r < mu*tau
-    zero(r)
-  else # r <= -mu*(1-tau)
-    r + mu*(1-tau)
-  end
-end
-
-function moreau_pinball(r, tau, mu)
-  if r >= mu*tau
-    tau*r - 1//2*mu*abs2(tau)
-  elseif r <= -mu * (1-tau)
-    -(1-tau)*r - 1//2*mu*abs2(1-tau)
-  else
-    1//2 * inv(mu) * abs2(r)
-  end
-end
-
 """
     ald_majorizer_weight(r_anchor, tau, xi)
 
@@ -40,13 +17,6 @@ This is tight at `sₜ = rₜ - c`.
   # s == 0 gives min(1/ξ, Inf) = 1/ξ
   return min(inv(xi), inv(2 * abs(s)))
 end
-#
-# MOREAU REGULARIZATION
-#
-@inline function cache_logf(family::ALD, link, y, eta, mu, phi, xi)
-  τ = family.τ
-  return log(τ * (1 - τ)) + log(phi) - moreau_pinball(y - mu, τ, xi)*phi
-end
 
 """
 Majorizer of the Moreau-smoothed pinball loss at the anchor residual `rₜ = y - μₜ`:
@@ -63,7 +33,10 @@ function surrogate_logf(family::ALD, link, y, eta, mu_anchor, phi, xi)
   return -phi * M + log(tau * (1 - tau)) + log(phi)
 end
 
-function irls_pair(family::ALD, link, y, eta, mu, zweight, xi)
+function irls_pair(family::ALD, link::Link,
+    y, eta, mu, xi
+  )
+  #
   tau = family.τ
   a = 2tau - 1
   c = a * xi / 2
@@ -72,31 +45,22 @@ function irls_pair(family::ALD, link, y, eta, mu, zweight, xi)
   # The majorizer is minimized at y - μ = c - a/(2w).
   # The working residual is the distance to it.
   r = (y - mu - c + a / (2w)) / dμdη
-  d = zweight * dμdη * w
+  d = dμdη * w
   return d, r
 end
 
-@inline pair_deviance(family::ALD, y, mu, xi) = moreau_pinball(y - mu, family.τ, xi)
-
-check_family_link(::ALD, link) = link isa IdentityLink ||
-  throw(ArgumentError("The ALD family supports only the identity link; got $(link)."))
-
 """
-Seed the scale σ̂ from the exact pinball loss at the current coefficients, then start the
-smoothing schedule at `smooth_max * σ̂`.
+Start the smoothing schedule at `smooth_max * σ̂`.
 """
 function init_smoothing!(model::SpatialVertexModel{<:VertexGLM{<:ALD}}, opt)
-  xi = model.caches.xi
-  xi[] = 0.0                                   # Moreau envelope at ξ = 0 is the pinball loss
-  update_caches!(model; nchunks = opt.nchunks)
-  update_dispersion!(model, opt, opt.nchunks)  # σ̂ = Σ z ρ_τ(r) / Σ z
-  xi[] = opt.smooth_max * user_dispersion(first(model.vertex))
+  model.caches.xi[] = opt.smooth_max * user_dispersion(first(model.vertex))
   return nothing
 end
 
 """
-Set ξ = level(iter) * σ̂. Returns `true` if ξ changed. At the floor ξ only follows σ̂ when it
-has drifted by more than `smooth_rtol`, so the loop can converge at a fixed objective.
+Set ξ = level(iter) * σ̂. Returns `true` if ξ changed. At the floor ξ only 
+follows σ̂ when it has drifted by more than `smooth_rtol`, so the loop can 
+converge at a fixed objective.
 """
 function update_smoothing!(model::SpatialVertexModel{<:VertexGLM{<:ALD}}, opt, iter)
   xi = model.caches.xi
@@ -109,9 +73,6 @@ function update_smoothing!(model::SpatialVertexModel{<:VertexGLM{<:ALD}}, opt, i
   xi[] = xi_next
   return true
 end
-
-# Exact (unsmoothed pinball) negative log-likelihood
-report_negloglik(model::SpatialVertexModel{<:VertexGLM{<:ALD}}, nchunks) = eval_negloglik(model; nchunks)
 
 """
     fitqreg(VertexGLM, y, X, S, tri; quantile = 0.5, kwargs...)

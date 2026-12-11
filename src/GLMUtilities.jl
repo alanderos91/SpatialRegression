@@ -5,14 +5,13 @@ It provides:
 - A three-parameter `AsymmetricLaplace` with location `μ` denoting its 
   `τ`-quantile. Its scale parameter `σ` is its dispersion parameter.
   It subtypes `ContinuousUnivariateDistribution` from Distributions.jl.
-- `logpdf` used internally for evaluating log-likelihood contributions.
+- `loglik` used internally for evaluating log-likelihood contributions.
   It assumes the inverse scale parameterization.
-- `pinball` for working with the `ALD` (`AsymmetricLaplace`) distribution.
+- `pinball` `moreau_pinball`, and `prox_pinball` for working with the
+  `AsymmetricLaplace` (`ALD`) distribution.
 - `deviance`
 - `needs_dispersion`
 - `meanfun`
-- `linpred`
-- `dispfun`
 - `meanderiv`
 - `varfun`
 - `create_component` for building mixture distributions in the spatial
@@ -44,10 +43,10 @@ using Random: AbstractRNG
 using GLM:
   Link,
   IdentityLink, LogitLink, LogLink,
-  canonicallink, glm, coef
+  canonicallink
 import Base: eltype, rand
 import Distributions
-import Distributions: params, partype, location, scale, pdf, logpdf, cdf, logcdf
+import Distributions: params, partype, location, scale
 import Statistics: mean, median, quantile, std, var
 import StatsBase: kurtosis, skewness, entropy, mode, params
 
@@ -57,7 +56,7 @@ export Distribution, UnivariateDistribution, MixtureModel,
   Link,
   IdentityLink, LogitLink, LogLink,
   canonicallink,
-  AsymmetricLaplace, ALD, pinball
+  AsymmetricLaplace, ALD, pinball, moreau_pinball, prox_pinball
 #
 # Asymmetric Laplace Distribution
 #
@@ -174,31 +173,48 @@ end
 
 #### Sampling
 # use the quantile fallback defined in univariates.jl
-
+#
+# ALD HELPER FUNCTIONS
+#
 pinball(r, tau) = (tau - 1//2)*r + 1//2*abs(r)
+
+function prox_pinball(r, tau, xi)
+  if r >= xi*tau
+    r - xi*tau
+  elseif -xi*(1-tau) < r < xi*tau
+    zero(r)
+  else # r <= -xi*(1-tau)
+    r + xi*(1-tau)
+  end
+end
+
+function moreau_pinball(r, tau, xi)
+  if r >= xi*tau
+    tau*r - 1//2*xi*abs2(tau)
+  elseif r <= -xi * (1-tau)
+    -(1-tau)*r - 1//2*xi*abs2(1-tau)
+  else
+    1//2 * inv(xi) * abs2(r)
+  end
+end
 #
 # LOG-LIKELIHOOD: Use mean parameter only
 #
-function logpdf(y, mu, phi, ::Normal, n = one(y))
+function loglik(::Normal, y, mu, phi, xi)
   if isfinite(phi)
     -1//2 * (abs2(y - mu) * phi + log(2*π/phi))
   else
     y == mu ? typemax(phi) : typemin(phi)
   end
 end
-logpdf(y, mu, phi, ::Bernoulli, n = one(y)) = isone(y) ? log(mu) : log1p(-mu)
-logpdf(y, mu, phi, ::Binomial, n = one(y)) = begin
-  if isone(n)
-    logpdf(y, mu, phi, Bernoulli(), n)
-  else
-    y * log(mu) + (n-y) * log(1-mu) + loggamma(n+1) - loggamma(y+1) - loggamma(n-y+1)
-  end
-end
-logpdf(y, mu, phi, ::Poisson, n = one(y)) = xlogy(y, mu) - mu - loggamma(y+1)
-function logpdf(y, mu, phi, d::ALD, n = one(y))
+loglik(::Bernoulli, y, mu, phi, xi) = isone(y) ? log(mu) : log1p(-mu)
+loglik(::Binomial, y, mu, phi, xi) = loglik(Bernoulli(), y, mu, phi, xi)
+loglik(::Poisson, y, mu, phi, xi) = xlogy(y, mu) - mu - loggamma(y+1)
+
+function loglik(d::ALD, y, mu, phi, xi)
   if isfinite(phi)
     τ = d.τ
-    log(τ * (1 - τ)) + log(phi) - pinball(y - mu, τ) * phi
+    log(τ * (1 - τ)) + log(phi) - moreau_pinball(y - mu, τ, xi) * phi
   else
     y == mu ? typemax(phi) : typemin(phi)
   end
@@ -206,38 +222,30 @@ end
 #
 # LOG-LIKELIHOOD: Use linear predictor to avoid -Inf/NaN
 #
-logpdf(y, mu, phi, eta, family::Distribution, link::Link, n = one(y)) = logpdf(y, mu, phi, family, n)
-logpdf(y, mu, phi, eta, ::Bernoulli, ::LogitLink, n = one(y)) = begin
+loglik(family::UnivariateDistribution, link::Link, y, eta, mu, phi, xi) =
+  loglik(family, y, mu, phi, xi)
+
+function loglik(::Bernoulli, ::LogitLink, y, eta, mu, phi, xi)
   if abs(eta) ≥ 32
     isone(y) ? loglogistic(eta) : log1mlogistic(eta)
   else
-    logpdf(y, mu, phi, Bernoulli(), n)
-  end
-end
-logpdf(y, mu, phi, eta, ::Binomial, ::LogitLink, n = one(y)) = begin
-  if isone(n)
-    logpdf(y, mu, phi, eta, Bernoulli(), LogitLink(), n)
-  else
-    y * loglogistic(eta) + (n-y) * log1mlogistic(eta) + loggamma(n+1) - loggamma(y+1) - loggamma(n-y+1)
+    loglik(Bernoulli(), y, mu, phi, xi)
   end
 end
 
-export logpdf
+function loglik(::Binomial, link::LogitLink, y, eta, mu, phi, xi)
+  loglik(Bernoulli(), link, y, eta, mu, phi, xi)
+end
+
+export loglik
 #
 # DEVIANCE
 #
-deviance(::Normal, y, mu) = abs2(y - mu)
-deviance(::Bernoulli, y, mu) = -2 * (isone(y) ? log(mu) : log1p(-mu))
-deviance(::Binomial, y, mu) = deviance(Bernoulli(), y, mu)
-# deviance(::Binomial, y, mu) = begin
-#   if y <= 1 # 0 <= y <= 1
-#     deviance(Bernoulli(), y, mu)
-#   else # y > 1
-#     2 * (y * (log(y) - log(mu)) + (1-y) * (log1p(-y) - log1p(-mu)))
-#   end
-# end
-deviance(::Poisson, y, mu) = 2 * (xlogy(y, y / mu) - (y - mu))
-deviance(d::ALD, y, mu) = pinball(y - mu, d.τ)
+deviance(::Normal, y, mu, xi) = abs2(y - mu)
+deviance(::Bernoulli, y, mu, xi) = -2 * (isone(y) ? log(mu) : log1p(-mu))
+deviance(::Binomial, y, mu, xi) = deviance(Bernoulli(), y, mu, xi)
+deviance(::Poisson, y, mu, xi) = 2 * (xlogy(y, y / mu) - (y - mu))
+deviance(d::ALD, y, mu, xi) = 2 * moreau_pinball(y - mu, d.τ, xi)
 
 export deviance
 #
@@ -247,13 +255,10 @@ needs_dispersion(::Distribution) = false
 needs_dispersion(::Normal) = true
 needs_dispersion(::ALD) = true
 
-dispfun(d::Distribution, phi) = begin
-  needs_dispersion(d) ? _dispfun(d, phi) : one(phi)
-end
-_dispfun(::Normal, phi) = phi
-_dispfun(::ALD, phi) = phi
+dispersion_exponent(::Normal) = 1//2
+dispersion_exponent(::ALD) = 1
 
-export needs_dispersion, dispfun
+export needs_dispersion, dispersion_exponent
 #
 # (INVERSE) LINK FUNCTIONS
 #
@@ -261,11 +266,7 @@ meanfun(::IdentityLink, eta) = eta
 meanfun(::LogitLink, eta) = logistic(eta)
 meanfun(::LogLink, eta) = exp(eta)
 
-linpred(::IdentityLink, mu) = mu
-linpred(::LogitLink, mu) = logit(mu)
-linpred(::LogLink, mu) = log(mu)
-
-export meanfun, linpred
+export meanfun
 #
 # MEAN FUNCTION DERIVATIVE
 #
@@ -298,19 +299,6 @@ cancancel(::Normal, ::IdentityLink) = true
 cancancel(::Poisson, ::LogLink) = true
 
 export cancancel
-#
-# INITIALIZATION
-#
-mustart(::Normal, y) = y
-mustart(::Bernoulli, y) = (y + oftype(float(y), 1/2)) / 2
-mustart(::Binomial, y) = mustart(Bernoulli(), y)
-mustart(::Poisson, y) = begin
-  fy = float(y)
-  fy + oftype(fy, 1/10)
-end
-mustart(::ALD, y) = y
-
-export mustart
 #
 # MIXTURES
 #
@@ -371,12 +359,13 @@ export create_component
 #
 # NUMERICAL STABILITY
 #
-function stable_irls_weight(family, link, η, μ, dμdη)
+function stable_irls_weight(family, link, μ, dμdη)
   return cancancel(family, link) ? dμdη : abs2(dμdη) / varfun(family, μ)
 end
 
-function weighted_sumexp(alpha, logf, m = argmax(logf))
+function weighted_sumexp(alpha, logf, m = pivot(alpha, logf))
   logf_m = logf[m]
+  isinf(logf_m) && return one(eltype(logf)), logf_m
   s = zero(eltype(logf))
   for (a_k, logf_k) in zip(alpha, logf)
     iszero(a_k) && continue # 0 * exp(Δ) is NaN when Δ overflows
@@ -385,17 +374,34 @@ function weighted_sumexp(alpha, logf, m = argmax(logf))
   return s, logf_m
 end
 
-function weighted_logsumexp(alpha, logf, m = argmax(logf))
+function weighted_logsumexp(alpha, logf, m = pivot(alpha, logf))
   s, logf_m = weighted_sumexp(alpha, logf, m)
   return log(s) + logf_m
 end
 
-function stable_convex_weight(k::Integer, alpha, logf, m = argmax(logf))
+function stable_convex_weight(k::Integer, alpha, logf, m = pivot(alpha, logf))
   iszero(alpha[k]) && return zero(float(eltype(logf)))
   s, logf_m = weighted_sumexp(alpha, logf, m)
   return alpha[k]*exp(logf[k] - logf_m) / s
 end
 
-export stable_irls_weight, weighted_sumexp, weighted_logsumexp, stable_convex_weight
+"""
+    pivot(alpha, logf)
+
+Index of the largest `logf[k]` among components with `alpha[k] > 0`.
+Used with [`weighted_logsumexp`](@ref) and [`stable_convex_weight`](@ref) to
+prevent components with zero weight from dictating the scale.
+"""
+@inline function pivot(alpha, logf)
+  m, best = 0, typemin(eltype(logf))
+  for k in eachindex(alpha, logf)
+    if alpha[k] > 0 && (m == 0 || logf[k] > best)
+      m, best = k, logf[k]
+    end
+  end
+  return m
+end
+
+export stable_irls_weight, weighted_sumexp, weighted_logsumexp, stable_convex_weight, pivot
 
 end # module
