@@ -29,39 +29,120 @@ function equilateral_refinement(Δ, max_area)
   return Δnew
 end
 
-function forward_difference_matrix(n)
-  I_idx = 1:(n-1)
-  J_idx = 1:(n-1)
-  V_main = fill(-1.0, n - 1)
+default_indices(mesh) =
+  DelaunayTriangulation.each_solid_vertex(mesh) |> collect |> sort!
 
-  # Construct sparse matrix of size (n-1) x n
-  D = sparse(1:(n-1), 1:(n-1), -1.0, n - 1, n)
-  D .+= sparse(1:(n-1), 2:n, 1.0, n - 1, n)
-  return D
+"""
+    mesh_edges(mesh, k = 1; indices = default_indices(mesh))
+
+Unordered vertex pairs `(j, m)` with `j < m`, given as positions in `indices`,
+such that `m` lies in the k-th iterated neighbourhood of `j`.Each undirected
+pair appears once. Ghost vertices, and any vertex not listed in `indices`, are
+dropped.
+"""
+function mesh_edges(mesh, k::Integer = 1; indices = default_indices(mesh))
+  id2col = Dict(id => j for (j, id) in enumerate(indices))
+  edges = Tuple{Int,Int}[]
+  for (j, id) in enumerate(indices)
+    for other in DelaunayTriangulation.iterated_neighbourhood(mesh, id, k)
+      m = get(id2col, other, 0)  # ghost vertices map to 0
+      if m > j                   # drops self and keeps each pair once
+        push!(edges, (j, m))
+      end
+    end
+  end
+  sort!(edges)
+  return edges
+end
+
+function mesh_weights(f, mesh, k::Integer = 1;
+    indices = default_indices(mesh),
+    edges = mesh_edges(mesh, k; indices),
+  )
+  w = Vector{Float64}(undef, length(edges))
+  for (e, (j, m)) in enumerate(edges)
+    p = DelaunayTriangulation.get_point(mesh, indices[j])
+    q = DelaunayTriangulation.get_point(mesh, indices[m])
+    w[e] = f(DelaunayTriangulation.dist(p, q))
+  end
+  return w
+end
+
+"""
+    forward_difference_matrix(mesh, k = 1; indices = default_indices(mesh),
+                              edges = mesh_edges(mesh, k; indices))
+
+Oriented edge-incidence matrix, size |E| x n. Row e = (j, m) has -1 in column j
+and +1 in column m, so (D * β)[e] = β[m] - β[j]. Weights are applied by the 
+caller in edge space.
+"""
+function forward_difference_matrix(mesh, k::Integer = 1;
+    indices = default_indices(mesh),
+    edges = mesh_edges(mesh, k; indices),
+  )
+  #
+  n, ne = length(indices), length(edges)
+  rows = repeat(1:ne, inner = 2)
+  cols = Vector{Int}(undef, 2ne)
+  vals = Vector{Float64}(undef, 2ne)
+  for (e, (j, m)) in enumerate(edges)
+    cols[2*e-1], vals[2*e-1] = j, -1.0
+    cols[2*e], vals[2*e] = m, 1.0
+  end
+  return sparse(rows, cols, vals, ne, n)
+end
+
+"Number of connected components of the graph. Equals the null-space dimension of D'D."
+function n_components(n::Integer, edges)
+  parent = collect(1:n)
+  function find(i)
+    while parent[i] != i
+      parent[i] = parent[parent[i]]
+      i = parent[i]
+    end
+    return i
+  end
+  for (j, m) in edges
+    rj, rm = find(j), find(m)
+    if rj != rm
+      parent[rj] = rm
+    end
+  end
+  return count(i -> find(i) == i, 1:n)
+end
+
+"""
+    check_difference_operator(D, edges)
+
+Sanity checks; throws on failure, returns the number of connected components.
+"""
+function check_difference_operator(D, edges)
+  ne, n = size(D)
+  @assert ne == length(edges)
+  @assert nnz(D) == 2ne "each row should have exactly two entries"
+  @assert all(iszero, D * ones(n)) "constants must be in the null space"
+  L = D' * D
+  @assert issymmetric(L)
+  deg = diag(L)
+  @assert all(deg .>= 0)
+  if all(deg .> 0)
+    @assert nnz(L) == n + 2ne "L should have n + 2|E| nonzeros"
+  end
+  return n_components(n, edges)
 end
 
 function simulate_data(n, p, Δ, family, link; lambda = 1.0, phi = 1.0)
   # Extract graphical structure
-  indices = each_solid_vertex(Δ) |> collect |> sort
+  indices = default_indices(Δ)
   vertices = [[get_point(Δ, v)...] for v in indices]
   points = get_points(Δ)
   id2vertex = Dict{Int,Int}(id => j for (j, id) in enumerate(indices))
-  D = forward_difference_matrix(length(vertices))
-  W = Symmetric(zeros(length(vertices), length(vertices)))
-  wmin, wmax = Inf, -Inf
-  
-  for (j, id) in enumerate(indices)
-    for other in DelaunayTriangulation.iterated_neighbourhood(Δ, id, 1)
-      k = id2vertex[other]
-      w = 1 / DelaunayTriangulation.dist(get_point(Δ, id), get_point(Δ, other))
-      w = sqrt(w)
-      W.data[j,k] = w
-      wmin = min(wmin, w)
-      wmax = max(wmax, w)
-    end
-  end
-  W = W #./ wmax
-  Q = Symmetric(W * D' * D * W + 1e-2*I)
+  edges = mesh_edges(Δ, 1; indices)
+  D = forward_difference_matrix(Δ, 1; indices, edges)
+  W = mesh_weights(inv, Δ, 1; indices, edges) |> Diagonal
+  W.diag .= W.diag / mean(W.diag)
+  L = Matrix(transpose(D) * W * D)
+  Q = Symmetric(L + 1e-2*I)
   Σb = inv(lambda * Q)
 
   # Sample from the standard 2-simplex, then convert to Cartesian coords
@@ -73,17 +154,14 @@ function simulate_data(n, p, Δ, family, link; lambda = 1.0, phi = 1.0)
   Bfun(x, y) = -10*sin(7*π*(x + 0.15)) + 10*sin(7*π*y)
   X = 1/p*rand(Uniform(-1, 1), n, p)
   X[:, 1] .= 1
-  B = [1//8 * Bfun(s[1], s[2]) for j in 1:p, s in vertices] .+ reshape(
-    rand(MvNormal(zeros(length(vertices)), Σb), p),
-    p,
-    length(vertices)
-  )
+  B = [1//8 * Bfun(s[1], s[2]) for j in 1:p, s in vertices] .+
+    permutedims(rand(MvNormal(zeros(length(vertices)), Σb), p))
 
   y = zeros(n)
   H = MixtureModel[]
   for i in 1:n
     s = @views S[:, i]
-    j, k, l = find_triangle(Δ, s; concavity_protection = true) |> sort
+    j, k, l = SpatialRegression.locate(Δ, s)
     v1, v2, v3 = points[[j,k,l]]
     j, k, l = id2vertex[j], id2vertex[k], id2vertex[l]
     b1, b2, b3 = @views begin B[:, j], B[:, k], B[:, l] end
@@ -256,7 +334,7 @@ function run_benchmark(scenario_name, Δ, y, X, S, family, link, penalty, opts)
     family    = family,
     link      = link,
     penalty   = penalty,
-    rho       = opts.rho,
+    lambda    = opts.lambda,
     tol       = opts.tol,
     backtrack = opts.backtrack,
     maxiter   = 10,
@@ -268,7 +346,7 @@ function run_benchmark(scenario_name, Δ, y, X, S, family, link, penalty, opts)
     family    = family,
     link      = link,
     penalty   = penalty,
-    rho       = opts.rho,
+    lambda    = opts.lambda,
     tol       = opts.tol,
     backtrack = opts.backtrack,
     maxiter   = opts.maxiter,
@@ -330,7 +408,7 @@ function retrieve_data(scenario, seed)
   if !isfile(joinpath(DATA_DIR, filename))
     let
       Random.seed!(seed)
-      y, X, S, B, Φ, _ = scenario.data(scenario.mesh)
+      y, X, S, B, Φ, H = scenario.data(scenario.mesh)
       save_data(
         filename,
         "y",  y,
@@ -338,6 +416,7 @@ function retrieve_data(scenario, seed)
         "S",  S,
         "B",  B,
         "Φ",  Φ,
+        "H",  H,
         "mesh", scenario.mesh,
       )
     end
@@ -395,7 +474,7 @@ end
 #
 # TABLES
 #
-function table_summary()
+function table_summary(; coef_kwargs = (;))
   tbl = DataFrame(
     family    = String[],
     vertices  = Int[],
@@ -403,6 +482,7 @@ function table_summary()
     penalty   = String[],
     itr       = Int[],
     sec       = Float64[],
+    rmse0     = Float64[],
     rmse1     = Float64[],
     rmse2     = Float64[],
     rmse3     = Float64[],
@@ -412,7 +492,7 @@ function table_summary()
     file_basename = basename(fn) |> splitext |> first
     file_basename = split(file_basename, "_mesh") |> first
     family = extract_family(fn)
-    (y, X, S, B, Φ, MESH) = load_data(fn, "y", "X", "S", "B", "Φ", "mesh")
+    (y, X, S, B, Φ, H, MESH) = load_data(fn, "y", "X", "S", "B", "Φ", "H", "mesh")
     matching_models = filter(contains(file_basename), readdir(MODEL_DIR))
     map(matching_models) do modelfile
       model, mesh, metadata = load_model(modelfile, "model", "mesh", "metadata")
@@ -422,13 +502,14 @@ function table_summary()
       vertices = [[get_point(MESH, v)...] for v in indices]
 
       yhat = SpatialRegression.predict(model, X, S; kind = :mean)
-      Bhat = hcat([SpatialRegression.coefficients(model, v) for v in vertices]...)
-      Φhat = first(model.vertex).dispersion
+      Bhat = hcat([SpatialRegression.coefficients(model, v; coef_kwargs...) for v in vertices]...)
+      Φhat = param_dispersion(model)
 
       @assert length(y) == length(yhat) "Observed: $(length(yhat)); Expected: $(length(y))"
       @assert length(B) == length(Bhat) "Observed: $(length(Bhat)); Expected: $(length(B))"
       @assert length(Φ) == length(Φhat)
       
+      rmse0 = mean(abs2, mean.(H) - y) |> sqrt
       rmse1 = mean(abs2, y - yhat) |> sqrt
       rmse2 = mean(abs2, B - Bhat) |> sqrt
       rmse3 = mean(abs2, Φ - Φhat) |> sqrt
@@ -436,7 +517,7 @@ function table_summary()
       push!(tbl, (
         family, stats.num_solid_vertices, stats.num_solid_triangles,
         metadata.penalty_name, metadata.niter, metadata.timing,
-        rmse1, rmse2, rmse3,
+        rmse0, rmse1, rmse2, rmse3,
       ))
     end
   end
@@ -477,6 +558,7 @@ pretty_table(
         "Triangles",
         "Itrations",
         "Time (s)",
+        "RMSE0",
         "RMSE1",
         "RMSE2",
         "RMSE3",
@@ -484,11 +566,11 @@ pretty_table(
 
     formatters = [
         fmt__printf("%.2f", [4]),
-        fmt__printf("%.3f", [5, 6, 7]),
+        fmt__printf("%.3f", [5, 6, 7, 8]),
     ],
 
     alignment = [
-        :r, :r, :r, :r, :r, :r, :r
+        :r, :r, :r, :r, :r, :r, :r, :r
     ],
 
     row_group_labels = row_groups,
@@ -500,15 +582,15 @@ end
 function run_balanced(; bench=true, plot=true)
   instantiate_directories()
 
-  n, p  = 4*10^4, 1
-  rho   = 1e2
-  phi   = 1e-1
-  tol   = 1e-6
-  seed  = 1234
+  n, p      = 4*10^4, 1
+  lambda    = 1e0
+  phi       = 1e-1
+  tol       = 1e-6
+  seed      = 1234
   maxiter   = 2*10^3
   nthreads  = 4
   backtrack = 100
-  penalties = (L2Squared(), L1Approx(sqrt(1e-16)))
+  penalties = (L2Squared(), L1Approx(sqrt(1e-4)))
   meshes = get_meshes()
   MESH = meshes[end]
 
@@ -519,7 +601,7 @@ function run_balanced(; bench=true, plot=true)
     (;
       name    = "Equilateral-Uniform-Normal",
       dims    = (n, p),
-      data    = Δ -> simulate_data(n, p, Δ, Normal(), IdentityLink(); lambda = rho, phi = phi),
+      data    = Δ -> simulate_data(n, p, Δ, Normal(), IdentityLink(); lambda = 1e+2lambda, phi = phi),
       family  = Normal(),
       link    = IdentityLink(),
       mesh    = MESH,
@@ -530,7 +612,7 @@ function run_balanced(; bench=true, plot=true)
     (;
       name    = "Equilateral-Uniform-Binomial",
       dims    = (n, p),
-      data    = Δ -> simulate_data(n, p, Δ, Binomial(), LogitLink(); lambda = rho, phi = 1.0),
+      data    = Δ -> simulate_data(n, p, Δ, Binomial(), LogitLink(); lambda = 1e+2lambda, phi = 1.0),
       family  = Binomial(),
       link    = LogitLink(),
       mesh    = MESH,
@@ -541,14 +623,14 @@ function run_balanced(; bench=true, plot=true)
     (;
       name    = "Equilateral-Uniform-Poisson",
       dims    = (n, p),
-      data    = Δ -> simulate_data(n, p, Δ, Poisson(), LogLink(); lambda = rho, phi = 1.0),
+      data    = Δ -> simulate_data(n, p, Δ, Poisson(), LogLink(); lambda = 1e+2lambda, phi = 1.0),
       family  = Poisson(),
       link    = LogLink(),
       mesh    = MESH,
     ),
   ];
 
-  opts = (; rho, tol, maxiter, nthreads, backtrack)
+  opts = (; lambda, tol, maxiter, nthreads, backtrack)
 
   bench && for scenario in scenarios, Δ in meshes
     stats = statistics(Δ)
