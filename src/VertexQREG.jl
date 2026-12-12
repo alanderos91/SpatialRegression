@@ -43,10 +43,7 @@ function irls_pair(family::ALD, link::Link,
   w = ald_majorizer_weight(y - mu, tau, xi)
   dμdη = meanderiv(link, eta) # = 1.0
   # The majorizer is minimized at y - μ = c - a/(2w).
-  # The working residual is the distance to it.
-  r = (y - mu - c + a / (2w)) / dμdη
-  d = dμdη * w
-  return d, r
+  return abs2(dμdη) * w, dμdη * (w * (y - mu - c) + a / 2)
 end
 
 """

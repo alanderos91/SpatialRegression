@@ -192,29 +192,35 @@ function global_glm_coefficients(triobs::Vector{TriangleObs}, family, link;
   #
   p, q = size(first(triobs).X, 2), size(first(triobs).XN, 2)
   m = p + q
+  nmax = maximum(T -> length(T.y), triobs)
   theta, theta_new = zeros(m), zeros(m)
-  ∇, H, Δ, xt = zeros(m), zeros(m, m), zeros(m), zeros(m)
-  f = GlobalGLMObjective(triobs, family, link, p, zeros(maximum(T -> length(T.y), triobs)))
+  ∇, H, Δ = zeros(m), zeros(m, m), zeros(m)
+  W, s, u = zeros(nmax, m), zeros(nmax), zeros(nmax)   # sqrt(D)[X XN], sqrt(d), d*r
+  f = GlobalGLMObjective(triobs, family, link, p, zeros(nmax))
 
   nll = f(theta)
   converged = false
   for _ in 1:maxiter
     fill!(∇, 0); fill!(H, 0)
     for T in triobs
-      eta = _global_linpred!(view(f.eta, eachindex(T.y)), T, theta, p)
-      for (i, y) in enumerate(T.y)
-        mu = meanfun(link, eta[i])
-        d, r = irls_pair(family, link, y, eta[i], mu, zero(mu))
-        copyto!(xt, 1, view(T.X, i, :), 1, p)
-        copyto!(xt, p+1, view(T.XN, i, :), 1, q)
-        BLAS.axpy!(-d*r, xt, ∇)        # gradient of the negative log-likelihood
-        BLAS.syr!('U', d, xt, H)       # Fisher information (upper triangle)
+      n = length(T.y)
+      eta = _global_linpred!(view(f.eta, 1:n), T, theta, p)
+      sv, uv, Wv = view(s, 1:n), view(u, 1:n), view(W, 1:n, :)
+      for i in 1:n
+        d, dr = irls_pair(family, link, T.y[i], eta[i], meanfun(link, eta[i]), zero(Float64))
+        sv[i] = sqrt(d)
+        uv[i] = dr
       end
+      mul!(view(∇, 1:p),   T.X',  uv, -1.0, 1.0)   # ∇ -= [X XN]' (d .* r)
+      mul!(view(∇, p+1:m), T.XN', uv, -1.0, 1.0)
+      @. Wv[:, 1:p]   = sv * T.X
+      @. Wv[:, p+1:m] = sv * T.XN
+      BLAS.syrk!('U', 'T', 1.0, Wv, 1.0, H)        # H += W'W (upper triangle)
     end
     solve_spd!(Δ, H, ∇; check = false) || throw(ArgumentError(
       "Could not fit the starting GLM: its information matrix is singular. " *
       "Check X and XN for collinear columns, or, for Bernoulli, for separated data."))
-    t = linesearch!(f, theta_new, theta, Δ, backtrack)
+    t = linesearch!(f, theta_new, theta, Δ, dot(∇, Δ) / 2, backtrack)
     iszero(t) && break  # no decrease along the scoring direction
     nll_new = f(theta_new)
     copyto!(theta, theta_new)
@@ -237,20 +243,13 @@ eachtriobs(model::SpatialVertexModel, v::AbstractVertexModel) = eachtriobs(model
 
 eachvertex(model::SpatialVertexModel) = model.vertex
 
-function mixture_weight(T::TriangleObs, F::AbstractVecOrMat, i, t)
-  alpha = @get_triple T.A i
-  logf  = @get_triple F i
-  z = stable_convex_weight(t, alpha, logf)
-  return z < eps() ? zero(z) : z
-end
-
 function foldl_mixtures(op::F, init, v, triobs, caches) where F
   acc = init
   for ((triidx, T), idxrange) in zip(eachtriobs(triobs, v), v.part)
     t = get_triangle_vertices(T, v.index)
-    Fₜ = caches.logf[triidx]
+    zwts = caches.zwts[triidx]
     for (i, idx) in zip(eachobsindex(T), idxrange)
-      z = mixture_weight(T, Fₜ, i, t)
+      z = zwts[t, i]
       iszero(z) && continue
       acc = op(acc, T, i, idx, z)
     end
@@ -272,25 +271,54 @@ function init_cache_logf(triobs)
   return Dict(triidx => zeros(3, length(t.y)) for (triidx, t) in TriangleObsIterator(triobs))
 end
 
-function update_cache_logf!(caches, v::AbstractVertexModel, triobs::Vector{TriangleObs})
-  cache = caches.logf
-  j, β, η, μ = v.index, v.beta, v.eta, v.mu
-  family, link = v.family, v.link
-  φ = v.dispersion
-  xi = caches.xi[] # smoothing level, matching the surrogate (ALD only)
-  for (k, idxrange) in zip(v.triangles, v.part)
-    T = triobs[k]
-    triidx, y, X = T.triangle, T.y, T.X
-    t = get_triangle_vertices(T, j)
-    logf = view(cache[triidx], t, :)
-    ηₜ = view(η, idxrange)
-    mul!(ηₜ, X, β)                    # η = Xβ
-    ηₜ .+= view(v.offset, idxrange)   # η = Xβ + XN βN
-    @inbounds for (i, idx) in zip(eachindex(logf, y), idxrange)
-      μ[idx] = meanfun(link, η[idx])
-      logf[i] = GLMUtilities.loglik(family, link, y[i], η[idx], μ[idx], φ, xi)
+function mixture_weights(alpha, logfᵢ)
+  m = pivot(alpha, logfᵢ)
+  logf_m = logfᵢ[m]
+
+  if isinf(logf_m)
+    return ntuple(k -> stable_convex_weight(k, alpha, logfᵢ, m), Val(3))
+  end
+
+  o = ntuple(k -> iszero(alpha[k]) ? zero(logf_m) : alpha[k] * exp(logfᵢ[k] - logf_m), Val(3))
+  s = sum(o)
+
+  return ntuple(k -> o[k] / s, Val(3))
+end
+
+function update_cache_logf!(caches, vertex, triobs, t)
+  T, xi = triobs[t], caches.xi[]
+  y, X, logf = T.y, T.X, caches.logf[T.triangle]
+
+  # Cache the log-likelihoods and related values
+  for (k, j) in enumerate(T.triangle)
+    # Retrieve the j-th VertexGLM and its buffers
+    v = vertex[j]
+    idx = v.part[findfirst(==(t), v.triangles)]
+    η, μ, offset = view(v.eta, idx), view(v.mu, idx), view(v.offset, idx)
+    family, link, φ = get_family(v), get_link(v), v.dispersion
+
+    # Compute η = Xβ + XN βN
+    copyto!(η, offset)
+    mul!(η, X, v.beta, true, true)
+
+    # Fill in mean and log-likelihood contributions
+    @inbounds for i in eachindex(y)
+      μ[i] = meanfun(link, η[i])
+      logf[k, i] = GLMUtilities.loglik(family, link, y[i], η[i], μ[i], φ, xi)
     end
   end
+
+  # Cache the MM weights
+  zwts = caches.zwts[T.triangle]
+  @inbounds for i in eachindex(y)
+    alpha = @get_triple T.A i
+    logfᵢ = @get_triple logf i
+    z = mixture_weights(alpha, logfᵢ)
+    @inbounds for k in eachindex(alpha)
+      zwts[k, i] = ifelse(z[k] < eps(), zero(z[k]), z[k])
+    end
+  end
+  return nothing
 end
 
 # Used to store 0.5*(βⱼ + βₖ)
@@ -352,7 +380,7 @@ Evaluate the log probability density of `y` under the GLM at vertex `v`, with li
 @inline function vertex_logpdf(v::AbstractVertexModel, y, x, offset)
   family, link = v.family, v.link
   phi = v.dispersion
-  eta = dot(x, v.beta) + offset
+  eta = _dot_(x, v.beta) + offset
   mu = meanfun(link, eta)
   return GLMUtilities.loglik(family, link, y, eta, mu, phi, zero(phi))
 end
@@ -514,13 +542,12 @@ function update_coefficients!(model, nchunks, opt)
         if isempty(v.triangles)
           # Case: Incident observation sets are empty
           # Update the coefficients using the penalty term
-          model.vertex[v.index] = update_empty_case!(model.penalty, v, v.weights, model.caches)
+          update_empty_case!(model.penalty, v, v.weights, model.caches)
           # The update is the exact minimizer of a quadratic surrogate, so the decrease is the decrement
           dec = g(v.beta) - g(v.beta_new)
         else
           # Case: There is at least one non-empty observation set
-          v_new, t, dec = mm_update_coef!(model.penalty, g, v, model.triobs, wrk, model.caches)
-          model.vertex[v.index] = v_new
+          t, dec = mm_update_coef!(model.penalty, g, v, model.triobs, wrk, model.caches)
           nfail += iszero(t)
         end
         dmax = max(dmax, dec)
@@ -552,31 +579,31 @@ decrement of the shared surrogate.
 function update_shared_coefficients!(model, nchunks, opt)
   has_shared(model) || return (0, 0.0)
   add_pair(a, b) = (a[1] .+ b[1], a[2] .+ b[2])
-  q = nvar_shared(model)
-  workitr = ChannelLike(eachvertex(model))
+  triobs, vertex, caches = model.triobs, model.vertex, model.caches
+  workitr = ChannelLike(eachindex(triobs))
   do_linesearch = needs_linesearch(get_family(model), get_link(model))
+  Δ, local_buffers = model.caches.workspace_N
 
   ∇L, ∇²L = @safe_blas begin
-    @tasks for _ in 1:nchunks
+    @tasks for i in 1:nchunks
       @set begin
         chunking = false
         reducer = add_pair
         outputtype = Tuple{Vector{Float64},Matrix{Float64}}
       end
-      local ∇ = zeros(q)
-      local H = zeros(q, q)
-      for v in workitr
-        accumulate_shared_derivs!(∇, H, v, model.triobs, model.caches)
+      local ∇, H, W, s, u = local_buffers[i]
+      fill!(∇, 0); fill!(H, 0);
+      for t in workitr
+        accumulate_shared_derivs!(∇, H, W, s, u, vertex, triobs, caches, t)
       end
       (∇, H)
     end
   end nchunks=nchunks
 
-  Δ = model.caches.workspace_N
   solve_spd!(Δ, ∇²L, ∇L)
   dec = dot(∇L, Δ) / 2   # Newton decrement of the shared surrogate
   g = SharedSurrogate(model, nchunks, opt)
-  t = mm_step!(g, model.beta_N_new, model.beta_N, Δ, opt.backtrack, do_linesearch)
+  t = mm_step!(g, model.beta_N_new, model.beta_N, Δ, dec, opt.backtrack, do_linesearch)
   set_param_shared_coeff!(model, model.beta_N_new)
 
   return Int(iszero(t)), dec

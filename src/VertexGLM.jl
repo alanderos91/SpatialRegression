@@ -49,15 +49,29 @@ end
 # CACHES
 #
 function build_caches(triobs::Vector{TriangleObs}, vertex::Vector{V}, ::AbstractPenalty, nvar, nchunks) where V <: VertexGLM
+  nmax = maximum(T -> length(T.y), triobs)
+  q = size(first(triobs).XN, 2)
   return (;
-    # Store log-likelihood values for each triangle
+    # Store log-likelihoods and MM weights for each triangle
     logf = init_cache_logf(triobs),
+    zwts = init_cache_logf(triobs),
     # matrix of local average coefficients in MM algorithm, Γ
     gamma = init_cache_gamma(vertex, nvar),
     # ∇L, ∇²L, Δ
     workspace = [(zeros(nvar), zeros(nvar, nvar), zeros(nvar)) for _ in 1:nchunks],
     # Δ for shared coefficients β_N
-    workspace_N = zeros(size(first(triobs).XN, 2)),
+    workspace_N = (
+      zeros(size(first(triobs).XN, 2)),
+      [
+        (
+          zeros(q),       # ∇
+          zeros(q, q),    # ∇²
+          zeros(nmax, q), # W
+          zeros(nmax),    # s
+          zeros(nmax),    # u
+        ) for _ in 1:nchunks
+      ]
+    ),
     # Moreau smoothing level ξ for the ALD family (ignored otherwise). Owned by this model,
     # mutated in place while annealing; the concrete Ref type keeps `caches` type-stable.
     xi = Ref{Float64}(1.0),
@@ -78,20 +92,22 @@ function update_offsets!(model::SpatialVertexModel{<:VertexGLM})
 end
 
 function update_caches!(model::SpatialVertexModel{<:VertexGLM}; nchunks::Int = Threads.nthreads())
-  workitr = ChannelLike(eachvertex(model))
-  @safe_blas begin
-    tforeach(1:nchunks; chunking = false) do _
-      for v in workitr
-        update_cache_logf!(model.caches, v, model.triobs)
-        update_cache_gamma!(model.caches.gamma, v, model.vertex)
-      end
+  workitr = ChannelLike(eachindex(model.triobs))
+  tforeach(1:nchunks; chunking = false) do _
+    for t in workitr
+      update_cache_logf!(model.caches, model.vertex, model.triobs, t)
     end
-  end nchunks=nchunks
+  end
+  for v in eachvertex(model)
+    update_cache_gamma!(model.caches.gamma, v, model.vertex)
+  end
 end
 
 function update_caches_serial!(model::SpatialVertexModel{<:VertexGLM})
+  for t in eachindex(model.triobs)
+    update_cache_logf!(model.caches, model.vertex, model.triobs, t)
+  end
   for v in eachvertex(model)
-    update_cache_logf!(model.caches, v, model.triobs)
     update_cache_gamma!(model.caches.gamma, v, model.vertex)
   end
 end
@@ -132,32 +148,58 @@ end
 # Surrogate in β_N, with βⱼ fixed at the anchor
 function eval_loss_surrogate_shared(beta_N, v, triobs, caches)
   _eval_loss_surrogate_(v, triobs, caches) do T, i, idx
-    v.eta[idx] - v.offset[idx] + dot(view(T.XN, i, :), beta_N)   # xᵀβⱼ is fixed here; reuse it
+    v.eta[idx] - v.offset[idx] + _dot_(view(T.XN, i, :), beta_N)   # xᵀβⱼ is fixed here; reuse it
   end
 end
 #
 # UPDATES
 #
 function irls_pair(family::UnivariateDistribution, link::Link, y, eta, mu, xi)
-  dμdη = meanderiv(link, eta)
-  r = (y - mu) / dμdη
-  d = stable_irls_weight(family, link, mu, dμdη)
-  return d, r
+  if cancancel(family, link)
+    # canonical link: dμ/dη = V(μ), so d = V(μ) and d·r = y − μ
+    return varfun(family, mu), y - mu
+  else
+    dμdη = meanderiv(link, eta)
+    V = varfun(family, mu)
+    return abs2(dμdη) / V, dμdη * (y - mu) / V   # d, d·r
+  end
 end
 
 function accumulate_irls!(row::R, ∇, H, v::VertexGLM, triobs, caches) where R
   family, link, phi, xi = v.family, v.link, v.dispersion, caches.xi[]
   foreach_mixture(v, triobs, caches) do T, i, idx, z
-    d, r = irls_pair(family, link, T.y[i], v.eta[idx], v.mu[idx], xi)
-    rank1_update!(∇, H, row(T, i), -z * d * r * phi, z * d * phi)
+    d, dr = irls_pair(family, link, T.y[i], v.eta[idx], v.mu[idx], xi)
+    rank1_update!(∇, H, row(T, i), -z * dr * phi, z * d * phi)
   end
   return nothing
 end
 
-function accumulate_shared_derivs!(∇, H, v::VertexGLM, triobs::Vector{TriangleObs}, caches)
-  accumulate_irls!(∇, H, v, triobs, caches) do T, i
-    view(T.XN, i, :)
+function accumulate_shared_derivs!(∇, H, W, s, u, vertex, triobs::Vector{TriangleObs}, caches, t)
+  T, xi = triobs[t], caches.xi[]
+  y, XN, zwts = T.y, T.XN, caches.zwts[T.triangle]
+  n = length(y)
+  W, s, u = view(W, 1:n, :), view(s, 1:n), view(u, 1:n)
+  fill!(s, 0); fill!(u, 0)
+
+  # Combine the IRLS weights of the triangle's three vertices
+  for (k, j) in enumerate(T.triangle)
+    v = vertex[j]
+    idx = v.part[findfirst(==(t), v.triangles)]
+    η, μ = view(v.eta, idx), view(v.mu, idx)
+    family, link, φ = get_family(v), get_link(v), v.dispersion
+    @inbounds for i in eachindex(y)
+      z = zwts[k, i]
+      iszero(z) && continue
+      d, dr = irls_pair(family, link, y[i], η[i], μ[i], xi)
+      s[i] += z * d * φ
+      u[i] += z * dr * φ
+    end
   end
+  @. s = sqrt(s)
+
+  mul!(∇, XN', u, -1.0, 1.0)              # ∇ -= XNᵀ u
+  @. W = s * XN
+  BLAS.syrk!('U', 'T', 1.0, W, 1.0, H)    # H += WᵀW (upper triangle)
   return nothing
 end
 
@@ -181,9 +223,9 @@ function mm_update_coef!(
   accumulate_penalty_derivs!(penalty, ∇L, ∇²L, v, Γ, g.opt.lambda)
   solve_spd!(Δ, ∇²L, ∇L)
   dec = _dot_(∇L, Δ) / 2
-  t = mm_step!(g, v.beta_new, v.beta, Δ, g.opt.backtrack, do_linesearch)
+  t = mm_step!(g, v.beta_new, v.beta, Δ, dec, g.opt.backtrack, do_linesearch)
 
-  return v, t, dec
+  return t, dec
 end
 
 """

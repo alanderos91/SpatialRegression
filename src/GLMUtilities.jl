@@ -176,9 +176,9 @@ end
 #
 # ALD HELPER FUNCTIONS
 #
-pinball(r, tau) = (tau - 1//2)*r + 1//2*abs(r)
+@inline pinball(r, tau) = (tau - 1//2)*r + 1//2*abs(r)
 
-function prox_pinball(r, tau, xi)
+@inline function prox_pinball(r, tau, xi)
   if r >= xi*tau
     r - xi*tau
   elseif -xi*(1-tau) < r < xi*tau
@@ -188,7 +188,7 @@ function prox_pinball(r, tau, xi)
   end
 end
 
-function moreau_pinball(r, tau, xi)
+@inline function moreau_pinball(r, tau, xi)
   if r >= xi*tau
     tau*r - 1//2*xi*abs2(tau)
   elseif r <= -xi * (1-tau)
@@ -200,18 +200,18 @@ end
 #
 # LOG-LIKELIHOOD: Use mean parameter only
 #
-function loglik(::Normal, y, mu, phi, xi)
+@inline function loglik(::Normal, y, mu, phi, xi)
   if isfinite(phi)
     -1//2 * (abs2(y - mu) * phi + log(2*π/phi))
   else
     y == mu ? typemax(phi) : typemin(phi)
   end
 end
-loglik(::Bernoulli, y, mu, phi, xi) = isone(y) ? log(mu) : log1p(-mu)
-loglik(::Binomial, y, mu, phi, xi) = loglik(Bernoulli(), y, mu, phi, xi)
-loglik(::Poisson, y, mu, phi, xi) = xlogy(y, mu) - mu - loggamma(y+1)
+@inline loglik(::Bernoulli, y, mu, phi, xi) = isone(y) ? log(mu) : log1p(-mu)
+@inline loglik(::Binomial, y, mu, phi, xi) = loglik(Bernoulli(), y, mu, phi, xi)
+@inline loglik(::Poisson, y, mu, phi, xi) = xlogy(y, mu) - mu - loggamma(y+1)
 
-function loglik(d::ALD, y, mu, phi, xi)
+@inline function loglik(d::ALD, y, mu, phi, xi)
   if isfinite(phi)
     τ = d.τ
     log(τ * (1 - τ)) + log(phi) - moreau_pinball(y - mu, τ, xi) * phi
@@ -222,10 +222,10 @@ end
 #
 # LOG-LIKELIHOOD: Use linear predictor to avoid -Inf/NaN
 #
-loglik(family::UnivariateDistribution, link::Link, y, eta, mu, phi, xi) =
+@inline loglik(family::UnivariateDistribution, link::Link, y, eta, mu, phi, xi) =
   loglik(family, y, mu, phi, xi)
 
-function loglik(::Bernoulli, ::LogitLink, y, eta, mu, phi, xi)
+@inline function loglik(::Bernoulli, ::LogitLink, y, eta, mu, phi, xi)
   if abs(eta) ≥ 32
     isone(y) ? loglogistic(eta) : log1mlogistic(eta)
   else
@@ -233,7 +233,7 @@ function loglik(::Bernoulli, ::LogitLink, y, eta, mu, phi, xi)
   end
 end
 
-function loglik(::Binomial, link::LogitLink, y, eta, mu, phi, xi)
+@inline function loglik(::Binomial, link::LogitLink, y, eta, mu, phi, xi)
   loglik(Bernoulli(), link, y, eta, mu, phi, xi)
 end
 
@@ -241,11 +241,11 @@ export loglik
 #
 # DEVIANCE
 #
-deviance(::Normal, y, mu, xi) = abs2(y - mu)
-deviance(::Bernoulli, y, mu, xi) = -2 * (isone(y) ? log(mu) : log1p(-mu))
-deviance(::Binomial, y, mu, xi) = deviance(Bernoulli(), y, mu, xi)
-deviance(::Poisson, y, mu, xi) = 2 * (xlogy(y, y / mu) - (y - mu))
-deviance(d::ALD, y, mu, xi) = 2 * moreau_pinball(y - mu, d.τ, xi)
+@inline deviance(::Normal, y, mu, xi) = abs2(y - mu)
+@inline deviance(::Bernoulli, y, mu, xi) = -2 * (isone(y) ? log(mu) : log1p(-mu))
+@inline deviance(::Binomial, y, mu, xi) = deviance(Bernoulli(), y, mu, xi)
+@inline deviance(::Poisson, y, mu, xi) = 2 * (xlogy(y, y / mu) - (y - mu))
+@inline deviance(d::ALD, y, mu, xi) = 2 * moreau_pinball(y - mu, d.τ, xi)
 
 export deviance
 #
@@ -262,30 +262,30 @@ export needs_dispersion, dispersion_exponent
 #
 # (INVERSE) LINK FUNCTIONS
 #
-meanfun(::IdentityLink, eta) = eta
-meanfun(::LogitLink, eta) = logistic(eta)
-meanfun(::LogLink, eta) = exp(eta)
+@inline meanfun(::IdentityLink, eta) = eta
+@inline meanfun(::LogitLink, eta) = logistic(eta)
+@inline meanfun(::LogLink, eta) = exp(eta)
 
 export meanfun
 #
 # MEAN FUNCTION DERIVATIVE
 #
-meanderiv(::IdentityLink, eta) = one(eta)
-meanderiv(::LogitLink, eta) = begin
+@inline meanderiv(::IdentityLink, eta) = one(eta)
+@inline meanderiv(::LogitLink, eta) = begin
   CUTOFF = abs(log10(eps(zero(eta))))
   eta = clamp(eta, -CUTOFF, CUTOFF)
   return exp(loglogistic(eta) + log1mlogistic(eta))
 end
-meanderiv(::LogLink, eta) = exp(eta)
+@inline meanderiv(::LogLink, eta) = exp(eta)
 
 export meanderiv
 #
 # VARIANCE FUNCTIONS
 #
-varfun(::Normal, mu) = one(mu)
-varfun(::Union{Bernoulli,Binomial}, mu) = mu * (1-mu)
-varfun(::Poisson, mu) = mu
-varfun(::ALD, mu) = one(mu)
+@inline varfun(::Normal, mu) = one(mu)
+@inline varfun(::Union{Bernoulli,Binomial}, mu) = mu * (1-mu)
+@inline varfun(::Poisson, mu) = mu
+@inline varfun(::ALD, mu) = one(mu)
 
 export varfun
 #
@@ -359,11 +359,7 @@ export create_component
 #
 # NUMERICAL STABILITY
 #
-function stable_irls_weight(family, link, μ, dμdη)
-  return cancancel(family, link) ? dμdη : abs2(dμdη) / varfun(family, μ)
-end
-
-function weighted_sumexp(alpha, logf, m = pivot(alpha, logf))
+@inline function weighted_sumexp(alpha, logf, m = pivot(alpha, logf))
   logf_m = logf[m]
   isinf(logf_m) && return one(eltype(logf)), logf_m
   s = zero(eltype(logf))
@@ -374,12 +370,12 @@ function weighted_sumexp(alpha, logf, m = pivot(alpha, logf))
   return s, logf_m
 end
 
-function weighted_logsumexp(alpha, logf, m = pivot(alpha, logf))
+@inline function weighted_logsumexp(alpha, logf, m = pivot(alpha, logf))
   s, logf_m = weighted_sumexp(alpha, logf, m)
   return log(s) + logf_m
 end
 
-function stable_convex_weight(k::Integer, alpha, logf, m = pivot(alpha, logf))
+@inline function stable_convex_weight(k::Integer, alpha, logf, m = pivot(alpha, logf))
   iszero(alpha[k]) && return zero(float(eltype(logf)))
   s, logf_m = weighted_sumexp(alpha, logf, m)
   return alpha[k]*exp(logf[k] - logf_m) / s
@@ -402,6 +398,6 @@ prevent components with zero weight from dictating the scale.
   return m
 end
 
-export stable_irls_weight, weighted_sumexp, weighted_logsumexp, stable_convex_weight, pivot
+export weighted_sumexp, weighted_logsumexp, stable_convex_weight, pivot
 
 end # module

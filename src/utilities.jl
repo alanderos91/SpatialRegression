@@ -87,15 +87,22 @@ macro safe_blas(code_block, options...)
   return esc(expr)
 end
 
-_dot_(x, beta) = length(beta) == 1 ? x[1]*beta[1] : dot(x, beta)
+@inline function _dot_(x, beta)
+  s = zero(eltype(beta))
+  @inbounds for j in eachindex(x, beta)
+    s = muladd(x[j], beta[j], s)
+  end
+  return s
+end
 
 @inline function rank1_update!(∇, H, x, g, h)
-  if length(x) == 1
-    @inbounds ∇[1] += g * x[1]
-    @inbounds H[1] += h * x[1] * x[1]
-  else
-    BLAS.axpy!(g, x, ∇)
-    BLAS.syr!('U', h, x, H)
+  @inbounds for j in eachindex(x)
+    xj = x[j]
+    ∇[j] += g * xj
+    hxj = h * xj
+    for i in firstindex(x):j
+      H[i, j] += hxj * x[i]
+    end
   end
   return nothing
 end
@@ -135,14 +142,19 @@ function is_approx_decrease(f_new, f_old, rtol)
   return f_new <= f_old || isapprox(f_new, f_old, rtol = rtol)
 end
 
-function linesearch!(f, βₙ₊₁, βₙ, Δ, backtrack)
-  # Backtracking line search
-  t = 1.0
+function linesearch!(f, βₙ₊₁, βₙ, Δ, dec, backtrack; c = 0.25)
+  t = 2.0
   objective = f(βₙ)
+  # Predicted decreases below this can't be resolved when evaluating f
+  noise = sqrt(eps()) * abs(objective)
   for step in 0:backtrack
     @. βₙ₊₁ = βₙ - t * Δ
     objective_new = f(βₙ₊₁)
-    if is_approx_decrease(objective_new, objective, sqrt(eps()))
+    # Armijo: achieve a fraction c of the predicted decrease t∇ᵀΔ = 2t·dec
+    sufficient = objective_new <= objective - 2c * t * dec
+    # Already converged to rounding: keep the old tolerance
+    negligible = 2t * dec <= noise && is_approx_decrease(objective_new, objective, sqrt(eps()))
+    if sufficient || negligible
       break
     elseif step < backtrack
       t /= 2
@@ -161,8 +173,8 @@ needs_linesearch(::UnivariateDistribution, ::Link) = true
 needs_linesearch(::Normal, ::IdentityLink) = false
 needs_linesearch(::ALD, ::IdentityLink) = false
 
-function mm_step!(g, βnew, β, Δ, backtrack, do_linesearch)
-  do_linesearch && return linesearch!(g, βnew, β, Δ, backtrack)
+function mm_step!(g, βnew, β, Δ, dec, backtrack, do_linesearch)
+  do_linesearch && return linesearch!(g, βnew, β, Δ, dec, backtrack)
   @. βnew = β - Δ
   return 1.0
 end
