@@ -496,22 +496,53 @@ end
 #
 # DIAGNOSTICS
 #
-function pit_residuals(m::SpatialVertexModel, y, X, S; XN = zeros(eltype(X), size(X, 1), 0))
+"""
+    pit_residuals(model, y, X, S; XN, rng = default_rng())
+
+PIT residuals on the standard normal scale: `Φ⁻¹(u)`, where `u` is the fitted
+mixture CDF at `y[i]`.
+
+For discrete families, `u` is randomized uniformly over the jump at `y[i]`,
+with `u = (1 - V) F(y[i] - 1) + V F(y[i])` and `V ~ U(0, 1)`. Residuals are
+exactly standard normal under the model.
+"""
+function pit_residuals(m::SpatialVertexModel, y, X, S;
+    XN = zeros(eltype(X), size(X, 1), 0),
+    rng::AbstractRNG = default_rng()
+  )
+  #
   res = zeros(size(X, 1))
   buffers = mixture_buffers(m)
-  pit_residuals!(res, m, y, X, S, buffers; XN)
+  pit_residuals!(res, m, y, X, S, buffers; XN, rng)
 end
 
-function pit_residuals!(res, m::SpatialVertexModel, y, X, S, buffers; XN = zeros(eltype(X), size(X, 1), 0))
+function pit_residuals!(res, m::SpatialVertexModel, y, X, S, buffers;
+    XN = zeros(eltype(X), size(X, 1), 0),
+    rng::AbstractRNG = default_rng()
+  )
+  #
   check_XN(m, XN)
+  is_discrete = get_family(m) isa Distributions.DiscreteUnivariateDistribution
   @views for i in axes(X, 1)
-    h  = _assemble_mixture_(X[i, :], S[:, i], m, buffers, dot(XN[i, :], m.beta_N))
+    h  = _assemble_mixture_(
+      X[i, :], S[:, i], m, buffers, dot(XN[i, :], m.beta_N)
+    )
     yi = y[i]
     alpha = ntuple(k -> h.prior.p[k], Val(3))
     logF  = ntuple(k -> Distributions.logcdf(h.components[k], yi), Val(3))
     logS  = ntuple(k -> Distributions.logccdf(h.components[k], yi), Val(3))
-    logL = weighted_logsumexp(alpha, logF)
-    logU = weighted_logsumexp(alpha, logS)
+    logL = weighted_logsumexp(alpha, logF)   # log P(Y ≤ yᵢ)
+    logU = weighted_logsumexp(alpha, logS)   # log P(Y > yᵢ)
+    if is_discrete
+      # log P(Y ≤ yᵢ - 1) and log P(Y > yᵢ - 1) bound the jump at yᵢ
+      logL0 = weighted_logsumexp(alpha,
+        ntuple(k -> Distributions.logcdf(h.components[k], yi - 1), Val(3)))
+      logU0 = weighted_logsumexp(alpha,
+        ntuple(k -> Distributions.logccdf(h.components[k], yi - 1), Val(3)))
+      V = rand(rng)
+      logL = weighted_logsumexp((1 - V, V), (logL0, logL))   # log u
+      logU = weighted_logsumexp((1 - V, V), (logU0, logU))   # log(1 - u)
+    end
     if logL < logU
       res[i] = Distributions.invlogcdf(Normal(), logL)
     else

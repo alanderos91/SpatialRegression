@@ -90,6 +90,9 @@ param_shared_coeff(m::SpatialVertexModel) = copy(m.beta_N)
 
 Retrieve the shared dispersion parameter. Defaults to `1.0` for families
 without a dispersion parameter.
+
+- `Normal`: Variance parameter, `σ²`.
+- `ALD`: Scale parameter, `σ`.
 """
 function param_dispersion(m::SpatialVertexModel{<:VertexGLM})
   return needs_dispersion(m) ? user_dispersion(first(m.vertex)) : 1.0
@@ -103,7 +106,7 @@ Penalty strength `λ` used in the most recent fit.
 param_lambda(m::SpatialVertexModel) = m.state.lambda
 
 """
-    param_all(m::SpatialVertexModel) -> NamedTuple
+    param_all(m::SpatialVertexModel)
 
 Returns a `NamedTuple` `(; B, beta_N, dispersion, lambda)` of all model
 parameters. Arrays are copies of internal values in `m`.
@@ -122,10 +125,11 @@ end
 """
     set_param_vertex_coeff!(m::SpatialVertexModel, B)
 
-Overwrite the vertex coefficients with columns of `B` (p × V).
+Overwrite the vertex coefficients with columns of `B` (p × V). Order must match
+that of `param_vertex_coeff(m)`.
 
-Order must match that of `param_vertex_coeff(m)`.
-Not thread-safe. Leaves the caches stale; call `update_caches!` before `eval_loss` or resuming a fit.
+Not thread-safe. Leaves the caches stale; call `update_caches!` before
+`eval_loss` or resuming a fit.
 """
 function set_param_vertex_coeff!(m::SpatialVertexModel, B::AbstractMatrix)
   size(B) == (nvar(m), nvertices(m)) || throw(DimensionMismatch(
@@ -142,7 +146,9 @@ end
     set_param_shared_coeff!(m::SpatialVertexModel{<:VertexGLM}, beta_N)
 
 Overwrite the shared coefficients and refresh the per-vertex offsets `x_Nᵀβ_N`.
-Not thread-safe. Leaves the caches stale; call `update_caches!` before `eval_loss` or resuming a fit.
+
+Not thread-safe. Leaves the caches stale; call `update_caches!` before
+`eval_loss` or resuming a fit.
 """
 function set_param_shared_coeff!(m::SpatialVertexModel{<:VertexGLM}, beta_N::AbstractVector)
   length(beta_N) == nvar_shared(m) || throw(DimensionMismatch(
@@ -157,7 +163,8 @@ end
 """
     set_param_dispersion!(m::SpatialVertexModel{<:VertexGLM}, disp)
 
-Set the shared dispersion.
+Set the shared dispersion parameter.
+
 Not thread-safe. Leaves the caches stale; call `update_caches!` before `eval_loss` or resuming a fit.
 """
 function set_param_dispersion!(m::SpatialVertexModel{<:VertexGLM}, disp::Real)
