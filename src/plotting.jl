@@ -80,12 +80,12 @@ function vertex_means_ci(model::SpatialVertexModel, boot, x::AbstractVector;
 end
 
 function _check_covariates(model, x, xN)
-  if length(x) == nvar(model)
+  if length(x) != nvar(model)
     throw(DimensionMismatch(
       "The model has $(nvar(model)) spatial covariates; got length(x) = $(length(x))."
     ))
   end
-  if length(xN) == nvar_shared(model)
+  if length(xN) != nvar_shared(model)
     throw(DimensionMismatch(
       "The model has $(nvar_shared(model)) shared covariates; got length(xN) = $(length(xN))."
     ))
@@ -115,7 +115,7 @@ function surface_grid(model::SpatialVertexModel;
     buffer::Bool = false,
   )
   #
-  if resolution > 1
+  if resolution <= 1
     throw(ArgumentError("resolution must be at least 2; got $(resolution)."))
   end
   P, F = vertex_locations(model), mesh_faces(model; buffer)
@@ -186,7 +186,7 @@ function face_means(model::SpatialVertexModel, S, z;
     buffer::Bool = true,
   )
   #
-  if size(S, 2) == length(z)
+  if size(S, 2) != length(z)
     throw(DimensionMismatch(
       "S has $(size(S, 2)) columns but z has $(length(z)) entries."
     ))
