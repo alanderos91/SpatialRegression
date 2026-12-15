@@ -59,6 +59,8 @@ export param_dispersion,
   get_link
 
 include("penalty.jl")
+include("CoefficientEvaluation.jl")
+include("CoefficientLBFGS.jl")
 export L2Squared, L1Approx
 
 include("cv.jl")

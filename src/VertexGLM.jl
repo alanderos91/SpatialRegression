@@ -259,6 +259,15 @@ by more than `tol`, or after `maxiter` iterations.
 For `family = ALD(τ)` the pinball loss is smoothed during fitting, starting at
 `smooth_max` and decreasing to `smooth_min` over `smooth_itr` iterations, both
 relative to the current scale estimate.
+
+Set `optimizer=:lbfgs` to use L-BFGS, with `update=:joint` (default) or
+`:block`. The default evaluator `:auto` selects a specialized family-link
+kernel when available. Use `:generic` or `:specialized` to select it explicitly.
+The default preconditioner is `:jacobi_empirical_fisher`. Alternatives are
+`:jacobi_mm` and, for binary logit models, `:jacobi_expected_fisher`.
+L-BFGS uses a gradient infinity-norm tolerance and fixes ALD smoothing.
+Set `fixed_smoothing` to choose that level explicitly and to run the original
+MM steps with the same stopping rule.
 """
 function fitmodel(::Type{VertexGLM}, yfull, Xfull, Sfull, tri;
     XN = zeros(eltype(Xfull), size(Xfull, 1), 0),
@@ -268,6 +277,11 @@ function fitmodel(::Type{VertexGLM}, yfull, Xfull, Sfull, tri;
     backtrack::Int = 5,
     tol::Real = 1e-3,
     lambda::Real = 1.0,
+    optimizer::Symbol = :mm,
+    update::Symbol = :joint,
+    evaluator::Symbol = :auto,
+    preconditioner::Symbol = :jacobi_empirical_fisher,
+    fixed_smoothing::Union{Nothing,Real} = nothing,
     smooth_max::Real = 10.0,   # ALD only
     smooth_min::Real = 0.1,    # ALD only
     smooth_itr::Real = 20,     # ALD only
@@ -276,13 +290,20 @@ function fitmodel(::Type{VertexGLM}, yfull, Xfull, Sfull, tri;
     verbose::Bool = false,
     kwargs...
   ) where {D <: UnivariateDistribution, L <: Link}
+  haskey(kwargs, :method) && throw(ArgumentError("Use optimizer and update in place of method"))
+  haskey(kwargs, :backend) && throw(ArgumentError("Use evaluator in place of backend"))
   check_family_link(family, link)
   VT = infer_vertex_type(VertexGLM, family, link)
   model = create_model(VT, yfull, Xfull, Sfull, tri; XN, nchunks, family, link, kwargs...)
   initialize!(model)
 
   opt = (; lambda, backtrack, verbose, smooth_max, smooth_min, smooth_itr, smooth_rtol)
-  iter, model, nlogl = _fitmodel_loop_(model, maxiter, tol, nchunks, opt)
+  if optimizer !== :mm || !isnothing(fixed_smoothing)
+    iter, model, nlogl = fit_optional_coefficients!(model,fixed_smoothing,opt,maxiter,tol,nchunks;
+      optimizer,update,evaluator,preconditioner)
+  else
+    iter, model, nlogl = _fitmodel_loop_(model, maxiter, tol, nchunks, opt)
+  end
   model.state.converged || @warn "The fit did not converge in $(maxiter) iterations." tol
   model.state.lsfailure > 0 && @warn "The line search failed $(model.state.lsfailure) times; those updates were skipped." backtrack
   return (; iterations = iter, model, negloglik = nlogl, converged = model.state.converged)
