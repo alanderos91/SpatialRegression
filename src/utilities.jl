@@ -143,7 +143,7 @@ function is_approx_decrease(f_new, f_old, rtol)
 end
 
 function linesearch!(f, βₙ₊₁, βₙ, Δ, dec, backtrack; c = 0.25)
-  t = 2.0
+  t = 1.0
   objective = f(βₙ)
   # Predicted decreases below this can't be resolved when evaluating f
   noise = sqrt(eps()) * abs(objective)
