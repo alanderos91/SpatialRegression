@@ -1,6 +1,7 @@
 module SpatialRegression
 
 using LinearAlgebra
+using SparseArrays: sparse
 using Statistics
 using StaticArrays
 using ForwardDiff
@@ -65,6 +66,8 @@ export L2Squared, L1Approx
 
 include("cv.jl")
 include("bootstrap.jl")
+include("inference.jl")
+export inference
 include("plotting.jl")
 
 end

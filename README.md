@@ -158,3 +158,63 @@ and ALD fits. To compare MM and L-BFGS for ALD under the same gradient
 criterion and smoothing level, pass the same positive `fixed_smoothing`
 to both. The example above keeps MM on its original stopping rule and
 smoothing schedule.
+
+### Inference for fitted models
+
+`SR.inference(model)` uses `method=:dml` by default. DML supports shared
+coefficients in binary logistic and identity-link asymmetric Laplace (ALD)
+mixtures. Use `method=:bootstrap` for parametric
+bootstrap intervals, including vertex coefficients and dispersion when present.
+Both methods reuse the observations, mesh and spatial penalty in the fitted model.
+The original `SR.bootstrap` API remains available.
+
+```julia
+pilot = results[2].logistic.model
+options = (; optimizer=:lbfgs, update=:joint, preconditioner=:jacobi_mm,
+           tol=0.01, maxiter=2000, backtrack=15)
+ci = SR.inference(pilot; folds=5, rng=MersenneTwister(5803),
+    options, alpha=0.05, ridge=1e-4, keep=true)
+display(hcat(ci.full_estimate, ci.beta_N.estimate, ci.beta_N.se, ci.beta_N.lb, ci.beta_N.ub))
+display(ci.diagnostics)
+
+# Check projection sensitivity without refitting the five models.
+alternative = SR.inference(pilot; method=:dml, folds=ci.fold_ids,
+    fold_coefficients=ci.fold_coefficients, ridge=0.1)
+```
+
+The DML columns are the full-sample estimate, cross-fitted one-step estimate,
+standard error and marginal 95% confidence limits. The projection uses sparse
+Cholesky on the summed local Fisher information. Its diagonal shift `ridge`
+(default `0.1`) is separate from the spatial penalty `lambda`. Inspect
+`imbalance` in each fold for sensitivity to this shift. These intervals assume
+independent observations, a fixed mesh and tuning parameters, and negligible
+regularization and one-step errors. Repeated measurements at a site may be
+dependent, so this example illustrates the API only.
+
+For an ALD model fitted with shared predictors, pass the same smoothing level
+and optimizer settings used in the full fit. Varying the number of inference
+folds leaves the selected penalty unchanged.
+
+```julia
+qfit = results[2].qreg
+for k in (5, 10)
+    qci = SR.inference(qfit.model; folds=k, rng=MersenneTwister(5803),
+        options=(; options..., fixed_smoothing=0.2))
+    display(qci.beta_N)
+end
+```
+
+ALD inference uses exact mixture scores for shared regression coefficients,
+projects out vertex coefficients and log scale, and estimates information
+by empirical score outer products. This requires a correctly specified ALD
+model and negligible smoothing bias. It does not provide DML intervals for
+the scale or for the predicted quantile curve.
+
+To switch to bootstrap inference on the same fit, use the same shared
+coefficient fields in the column order of `Z`.
+
+```julia
+boot = SR.inference(pilot; method=:bootstrap, options, replicates=100,
+    undersmooth=0.1, alpha=0.05, rng=MersenneTwister(5803))
+display(hcat(boot.beta_N.estimate, boot.beta_N.lb, boot.beta_N.ub))
+```
