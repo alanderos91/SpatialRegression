@@ -350,7 +350,7 @@ function run_benchmark_adaptive(seed=1903)
   hs = Horseshoe.make_test_meshes(n, sgrid, mgrid; ntheta)
   save(joinpath(FIG_DIR, "Horseshoe-Meshes.pdf"), hs.fig)
 
-  rho_grid = [1e-6, 1e-3, 1e0]
+  lambda_grid = [1e-6, 1e-3, 1e0]
   epsilon_grid = [1e-12, 1e-2, 1e-1]
 
   common_kwargs = (;
@@ -362,17 +362,17 @@ function run_benchmark_adaptive(seed=1903)
   )
 
   # L2Squared benchmarks
-  for rho in rho_grid
-    options = (; rho, common_kwargs...)
+  for lambda in lambda_grid
+    options = (; lambda, common_kwargs...)
     fig = Horseshoe.benchmark_adaptive_refinement(hs, L2Squared(), options)
-    save(joinpath(FIG_DIR, "Horseshoe-Adaptive_penalty=Ridge_rho=$(rho).pdf"), fig)
+    save(joinpath(FIG_DIR, "Horseshoe-Adaptive_penalty=Ridge_lambda=$(lambda).pdf"), fig)
   end
 
   # L1Smooth benchmarks
-  for rho in rho_grid, epsilon in epsilon_grid
-    options = (; rho, common_kwargs...)
+  for lambda in lambda_grid, epsilon in epsilon_grid
+    options = (; lambda, common_kwargs...)
     fig = Horseshoe.benchmark_adaptive_refinement(hs, L1Approx(epsilon), options)
-    save(joinpath(FIG_DIR, "Horseshoe-Adaptive_penalty=L1Smooth_rho=$(rho)_epsilon=$(epsilon).pdf"), fig)
+    save(joinpath(FIG_DIR, "Horseshoe-Adaptive_penalty=L1Smooth_lambda=$(lambda)_epsilon=$(epsilon).pdf"), fig)
   end
 end
 
