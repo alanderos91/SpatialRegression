@@ -11,10 +11,12 @@ Main functions:
 - `get_mesh()`: Retrieve the benchmark mesh.
 - `prepare_data(mesh)`: Full data set inside the mesh, standardized, with covariates split
   into spatial (vertex) and shared (non-spatial) columns.
-- `run_yu2025(; start = :cv)`: Run the benchmark on the full data for each penalty: cross
-  validation for lambda, the fit, a parametric bootstrap, then tables and figures. Each stage
-  is checkpointed; `start = :fit`, `:bootstrap` or `:report` resumes from the checkpoints.
-  Uses the covariates of Yu, Wang, and Wang (2025).
+- `run_yu2025(; start = :cv)`: Benchmark MM against L-BFGS on the full data for each penalty:
+  cross validation for lambda (MM, shared by both optimizers), the fits, 5-fold cross-fitted
+  DML intervals for the shared coefficients, then tables (regression, runtime, comparison,
+  calibration) and a few diagnostic figures. Each stage is checkpointed; `start = :fit`,
+  `:inference` or `:report` resumes from the checkpoints. Uses the covariates of Yu, Wang,
+  and Wang (2025).
 
 """
 module HMDA
@@ -628,37 +630,56 @@ end
 #
 # BENCHMARK: checkpointed stages
 #
-# Each case (penalty, on the benchmark mesh) runs four stages, each saved to
-# `models/<case>_<stage>.jld2`:
+# For each penalty, cross validation chooses lambda once, with MM. Two cases are then fitted at
+# that lambda, one per optimizer (see `OPTIMIZERS`):
 #
-#   :cv         choose lambda by cross validation
-#   :fit        fit at the CV lambda; saves the parameters
-#   :bootstrap  parametric bootstrap, refits at undersmooth × lambda
-#   :report     tables, figures and diagnostics
+#   mm      the package's own MM loop; `tol` bounds the largest per-vertex Newton decrement
+#   lbfgs   `fit_coefficient_options!` with joint L-BFGS steps and the MM Jacobi
+#           preconditioner; `tol` bounds ‖∇F‖∞, F the penalized negative log-likelihood
+#
+# The two stopping rules differ, so after every fit `fit_accuracy` measures both models with
+# the same code: F/n and (1/n)‖∇F‖∞. By default the L-BFGS tolerance is set to the gradient the
+# MM fit reaches, so both optimizers stop at the same accuracy.
+#
+# Checkpoints, in `models/`:
+#
+#   <penalty case>_cv.jld2   :cv         lambda by cross validation (MM), shared by both optimizers
+#   <case>_fit.jld2          :fit        fit at the CV lambda; parameters and accuracy
+#   <case>_inference.jld2    :inference  5-fold cross-fitted DML for the shared coefficients
+#   <case>_report.jld2       :report     table rows, figures and diagnostics
 #
 # `run_yu2025(; start = s)` loads the stages before `s` from their checkpoints and runs `s` and
 # every stage after it:
-#   start = :fit        reuse the CV lambda, then fit + bootstrap + report
-#   start = :bootstrap  reuse the fitted parameters, then bootstrap + report
+#   start = :fit        reuse the CV lambda, then fit + inference + report
+#   start = :inference  reuse the fitted parameters, then inference + report
 #   start = :report     reuse everything; only redraw tables and figures
 #
 # Checkpoints hold plain parameters, never the model object, because the model holds the data
 # (> 1M observations). The model is rebuilt from the data and the mesh; see `restore_model`.
 #
 
-const STAGES = (:cv, :fit, :bootstrap, :report)
+const STAGES = (:cv, :fit, :inference, :report)
 
-# `fitmodel` keywords shared by CV, the fit and the bootstrap refits.
+# Whether `stage` runs when the benchmark starts at `start`.
+runs(start, stage) = findfirst(==(stage), STAGES) >= findfirst(==(start), STAGES)
+
+# `fitmodel` keywords shared by CV, the fits and the DML refits.
 const DEFAULT_OPTS = (;
   maxiter = 2000,
-  tol = 1e-4,       # largest per-vertex Newton decrement
   backtrack = 16,
-  nchunks = Threads.nthreads(),
+  nchunks = 1,
   verbose = false,
 )
 
+# Optimizer-specific `fitmodel` keywords. The L-BFGS `tol` is added at run time as `n * epsilon`
+# (see `run_yu2025`): its stopping rule is on the gradient of the sum over all n observations.
+const OPTIMIZERS = (;
+  mm = (; optimizer = :mm, tol = 1e-4),   # largest per-vertex Newton decrement
+  lbfgs = (; optimizer = :lbfgs, update = :joint, preconditioner = :jacobi_mm),
+)
+
 const DEFAULT_CV = (;
-  # The likelihood is a sum over ~1M observations, so lambda is relative to the 
+  # The likelihood is a sum over ~1M observations, so lambda is relative to the
   # counts at the vertices: at 1e3 nearly every vertex is penalty-dominated,
   # which is close to a global GLM.
   grid_lambda = reverse(logrange(1e-1, 1e2, 10)),
@@ -666,18 +687,19 @@ const DEFAULT_CV = (;
   train_prop = 0.8,
 )
 
-const DEFAULT_BOOT = (;
-  replicates = 199,
+# Cross-fitted DML for the shared coefficients; see `?SpatialRegression.inference`.
+const DML_OPTS = (;
+  folds = 5,
+  ridge = 0.1,
   alpha = 0.05,
-  undersmooth = 0.1,
-  refit = false,      # do not re-run CV!!!
-  progress = true,
 )
 
 penalty_label(::L2Squared) = "Ridge"
 penalty_label(::L1Approx) = "L1Smooth"
+optimizer_label(o::Symbol) = o === :mm ? "MM" : o === :lbfgs ? "L-BFGS" : string(o)
 mesh_label(spacing) = "min_spacing=$(spacing)"
-case_name(penalty, spacing) = "HMDA_full_$(penalty_label(penalty))_$(mesh_label(spacing))"
+penalty_case(penalty, spacing) = "HMDA_full_$(penalty_label(penalty))_$(mesh_label(spacing))"
+case_name(penalty, optimizer, spacing) = "HMDA_full_$(penalty_label(penalty))_$(optimizer)_$(mesh_label(spacing))"
 
 checkpoint_path(case, stage) = joinpath("models", "$(case)_$(stage).jld2")
 
@@ -734,32 +756,57 @@ function vertex_permutation(saved, model)
 end
 
 """
-    restore_model(fit, data, mesh, penalty, opts) -> model
+    fit_accuracy(model; nchunks) -> (; objective, gradient)
+
+`F/n` and `(1/n)‖∇F‖∞` at the fitted parameters, where `F` is the penalized negative
+log-likelihood (`model(lambda)`) and `n` the number of observations. The gradient is the
+package's generic coefficient gradient over the vertex and shared coefficients, as its MM
+driver evaluates it. Every fit is measured with this one function, so the numbers are
+comparable whatever stopping rule the fit used.
+"""
+function fit_accuracy(model;
+    nchunks,
+  )
+  #
+  lambda = SR.param_lambda(model)
+  SR.update_caches!(model; nchunks)
+  F = model(lambda; nchunks)
+  work = SR.CoefficientWork(model, nchunks)
+  g, _, _ = SR.coefficient_derivatives(model, work, lambda, :joint, :none)
+  n = sum(T -> length(T.y), model.triobs)
+  return (; objective = F / n, gradient = norm(g, Inf) / n)
+end
+
+"""
+    restore_model(fit, data, mesh, penalty) -> model
 
 Rebuild the fitted model from a `:fit` checkpoint without refitting:
 
-1. Build and initialize the model from the data and the mesh, as `fitmodel` does.
+1. Build and initialize the model from the data and the mesh, as `fitmodel` does, and make
+   sure it carries `penalty` (the DML refits read the penalty from the model).
 2. Set the saved parameters with the package setters, columns matched by `vertex_permutation`.
    `set_param_shared_coeff!` also refreshes the per-vertex offsets.
 3. Refresh the caches, which the setters leave stale.
-4. Restore the fit state (`param_lambda` reads `model.state.lambda`), as `_fitmodel_loop_` sets it.
-5. Check the negative log-likelihood against the checkpoint.
+4. Restore the fit state (`param_lambda` reads `model.state.lambda`, and `inference` requires
+   `model.state.converged`).
+5. Check the penalized objective `F/n` against the checkpoint; this also checks the penalty
+   and lambda.
 
 The order of `model.triobs` doesn't matter: parameters live on vertices, and each
-`TriangleObs` keeps the original indices of its observations (`T.idx`), which is also how
-`bootstrap` writes its resampled responses.
+`TriangleObs` keeps the original indices of its observations (`T.idx`).
 """
-function restore_model(fit, data, mesh, penalty, opts)
+function restore_model(fit, data, mesh, penalty)
   (; y, X, XN, S) = data
   check_fingerprint(fit.fingerprint, data)
   fit.penalty == penalty_label(penalty) || throw(ArgumentError(
     "The checkpoint is for penalty $(fit.penalty), not $(penalty_label(penalty))."))
-  family, link, nchunks = Binomial(), LogitLink(), opts.nchunks
+  family, link, nchunks = Binomial(), LogitLink(), fit.opts.nchunks
 
   # 1. Build and initialize.
   VT = SR.infer_vertex_type(VertexGLM, family, link)
   model = SR.create_model(VT, y, X, S, mesh; XN, nchunks, family, link)
   SR.initialize!(model)
+  isequal(model.penalty, penalty) || (model = SR.Accessors.@set model.penalty = penalty)
 
   # 2.-3. Parameters, then caches.
   (; B, beta_N, dispersion, lambda) = fit.params
@@ -773,47 +820,45 @@ function restore_model(fit, data, mesh, penalty, opts)
   model = SR.Accessors.@set model.state = state
 
   # 5. Check.
-  nll = SR.eval_negloglik(model; nchunks)
-  if isapprox(nll, fit.negloglik; rtol = 1e-10)
-    @info "Restored the fitted model; negative log-likelihood $(nll) matches the checkpoint."
+  acc = fit_accuracy(model; nchunks)
+  if isapprox(acc.objective, fit.objective; rtol = 1e-10)
+    @info "Restored the fitted model; F/n = $(acc.objective) matches the checkpoint."
   else
-    @warn "Restored negative log-likelihood $(nll) differs from the checkpoint's $(fit.negloglik)."
+    @warn "Restored F/n = $(acc.objective) differs from the checkpoint's $(fit.objective)."
   end
   return model
 end
 
-# Re-order the vertex columns of a loaded bootstrap result to match `model`.
-function align_bootstrap(boot, model)
-  perm = vertex_permutation(boot, model)
-  perm == 1:length(perm) && return boot
-  ci = boot.beta
-  beta = merge(ci, (;
-    estimate = ci.estimate[:, perm], bias = ci.bias[:, perm], lb = ci.lb[:, perm], ub = ci.ub[:, perm],
-    data = isnothing(ci.data) ? nothing : ci.data[:, perm, :],
-  ))
-  return merge(boot, (; beta, ids = boot.ids[perm], locations = boot.locations[:, perm]))
-end
-
-# Compile the fit on a small subsample so the timed fit excludes compilation.
+# Compile the fit (and the accuracy measure) for one (penalty, optimizer) on a small subsample,
+# so the timed fit excludes compilation.
 function warmup!(warmed, data, mesh, penalty, opts, seed;
     pct = 0.01,
   )
   #
-  typeof(penalty) in warmed && return nothing
+  key = (typeof(penalty), opts.optimizer)
+  key in warmed && return nothing
   (; y, X, XN, S) = data
   n = length(y)
   iw = sort!(randperm(Xoshiro(seed), n)[1:min(n, max(1000, round(Int, pct * n)))])
   with_logger(NullLogger()) do   # non-convergence warnings are expected here
-    SR.fitmodel(VertexGLM, y[iw], X[iw, :], S[:, iw], mesh;
+    r = SR.fitmodel(VertexGLM, y[iw], X[iw, :], S[:, iw], mesh;
       merge(opts, (; XN = XN[iw, :], family = Binomial(), link = LogitLink(), penalty, lambda = 1.0, maxiter = 10))...)
+    fit_accuracy(r.model; nchunks = opts.nchunks)
   end
-  push!(warmed, typeof(penalty))
+  push!(warmed, key)
   return nothing
 end
 
 #
-# DIAGNOSTICS NOT COVERED BY THE PACKAGE PLOTS
+# FIGURES
 #
+# In the style of the package's Makie extension, reusing its helpers and palette.
+#
+function makie_ext()
+  E = Base.get_extension(SpatialRegression, :SpatialRegressionMakieExt)
+  isnothing(E) && error("The SpatialRegression Makie extension is not loaded.")
+  return E
+end
 
 """
     face_sums(model, S, z; buffer = false) -> (F, total, count)
@@ -837,61 +882,19 @@ function face_sums(model, S, z;
   return F, total, count
 end
 
-"""
-    population_means(B, beta_N, Xs, XNs, link) -> Vector
-
-Mean predicted probability at each vertex over the applicants `(Xs, XNs)`:
-`mean_i g⁻¹(x_iᵀβⱼ + x_{N,i}ᵀβ_N)`. At a vertex this equals `SR.average_response(model, s, Xs, XNs)`,
-and since the mixture mean is linear in the barycentric weights, interpolating the vertex
-values gives the population average exactly everywhere.
-"""
-function population_means(B, beta_N, Xs, XNs, link)
-  eta = Xs * B .+ XNs * beta_N   # nsub × V
-  return vec(mean(GLM.linkinv.(Ref(link), eta); dims = 1))
-end
-
-# Population means with basic bootstrap intervals, as `SR.vertex_means_ci` does for a fixed x.
-function population_means_ci(model, boot, Xs, XNs)
-  link = SR.get_link(model)
-  est = population_means(SR.param_vertex_coeff(model), SR.param_shared_coeff(model), Xs, XNs, link)
-  Bb, BNb = boot.beta.data, boot.beta_N.data
-  M = reduce(hcat, [population_means(view(Bb, :, :, b), view(BNb, :, b), Xs, XNs, link) for b in axes(Bb, 3)])
-  return SR.bootstrap_ci(est, M, boot.alpha, false)
-end
-
-# Semivariograms of the data and both residuals, on one subsample.
-function semivariogram_panels(S, y, r, z;
-    rng,
-    npoints = 5000,
-    nbins = 20,
-    maxdist = 5.0,
+# Panel filler that colours each face of `F` by `values` (NaN faces are transparent). Each face
+# gets its own copy of the vertices, so it gets a single colour.
+function face_fill(P, F, values, style;
+    subtitle = nothing,
   )
   #
-  n = length(y)
-  idx = n <= npoints ? collect(1:n) : sort!(randperm(rng, n)[1:npoints])
-  Ss = S[:, idx]
-  return (;
-    data = SR.semivariogram(Ss, y[idx]; nbins, maxdist),
-    response = SR.semivariogram(Ss, r[idx]; nbins, maxdist),
-    pit = SR.semivariogram(Ss, z[idx]; nbins, maxdist),
-    npoints = length(idx), maxdist,
-  )
-end
-
-#
-# Figures in the style of the package's Makie extension, reusing its helpers and palette.
-#
-function makie_ext()
-  E = Base.get_extension(SpatialRegression, :SpatialRegressionMakieExt)
-  isnothing(E) && error("The SpatialRegression Makie extension is not loaded.")
-  return E
-end
-
-# Band of the population-average prediction: lower bound | estimate | upper bound.
-function plot_population_mean(model, ci)
-  E = makie_ext()
-  rows = [(; name = "population-average P(denial)", panels = E._band_panels(ci.lb, ci.estimate, ci.ub))]
-  return E._vertex_maps(model, rows; buffer = false)
+  Pf = P[vec(permutedims(F)), :]
+  Ff = collect(reshape(1:3size(F, 1), 3, :)')
+  color = repeat(values; inner = 3)
+  return function (ax)
+    mesh!(ax, Pf, Ff; color, nan_color = :transparent, style...)
+    isnothing(subtitle) || (ax.subtitle = subtitle)
+  end
 end
 
 # PIT histogram (uniform under the model) and normal Q-Q plot of the randomized PIT residuals.
@@ -932,33 +935,36 @@ function plot_pit_map(model, S, z;
   stat = [c > 0 ? t / sqrt(c) : NaN for (t, c) in zip(total, count)]
   style = (; colormap = E.DIVERGING, colorrange = (-3, 3),
     lowclip = E.DIVERGING[0.0], highclip = E.DIVERGING[1.0])
-  # one copy of the vertices per face, so each face gets a single colour
-  function faces!(ax)
-    Pf = P[vec(permutedims(F)), :]
-    Ff = collect(reshape(1:3size(F, 1), 3, :)')
-    mesh!(ax, Pf, Ff; color = repeat(stat; inner = 3), nan_color = :transparent, style...)
-    ax.subtitle = "√n × mean; N(0, 1) under the model"
-  end
+  fill! = face_fill(P, F, stat, style; subtitle = "√n × mean; N(0, 1) under the model")
   rows = [(; name = "√n × mean PIT residual", style,
-    panels = [(; title = "Randomized PIT residual per triangle", fill! = faces!)])]
+    panels = [(; title = "Randomized PIT residual per triangle", fill!)])]
   return E._map_grid(model, rows; buffer)
 end
 
-function plot_semivariograms(sv)
+# Observed denial rate and mean fitted probability per triangle, side by side on one scale.
+# Triangles with fewer than `min_count` observations are left blank.
+function plot_observed_predicted(model, S, y, phat;
+    buffer = false,
+    min_count = 10,
+  )
+  #
   E = makie_ext()
-  fig = Figure()
-  sub = "$(sv.npoints) observations, pairs closer than $(sv.maxdist)°"
-  panels = (("Data", sv.data), ("Response residuals", sv.response), ("Randomized PIT residuals", sv.pit))
-  for (c, (title, g)) in enumerate(panels)
-    ax = Axis(fig[1, c]; title, subtitle = sub, titlefont = :regular,
-      xlabel = "distance (degrees)", ylabel = "semivariance", width = E.PANEL, height = 3E.PANEL ÷ 4)
-    c == 3 && hlines!(ax, 1; color = E.INK_SECONDARY, linestyle = :dash, linewidth = 1)
-    keep = isfinite.(g.gamma)
-    scatterlines!(ax, g.distance[keep], g.gamma[keep]; color = E.ACCENT, linewidth = 2, markersize = 8)
-    ylims!(ax, 0, nothing)
-  end
-  resize_to_layout!(fig)
-  return fig
+  P = permutedims(SR.vertex_locations(model))
+  F, obs, count = face_sums(model, S, y; buffer)
+  _, pred, _ = face_sums(model, S, phat; buffer)
+  rate(total) = [c >= min_count ? t / c : NaN for (t, c) in zip(total, count)]
+  obs_rate, pred_rate = rate(obs), rate(pred)
+  shown = filter(isfinite, vcat(obs_rate, pred_rate))
+  hi = isempty(shown) ? 1.0 : quantile(shown, 0.99)
+  cmap = isdefined(E, :SEQUENTIAL) ? E.SEQUENTIAL : :viridis
+  top = cmap isa Symbol ? cgrad(cmap)[1.0] : cmap[1.0]
+  style = (; colormap = cmap, colorrange = (0.0, hi), highclip = top)
+  sub = "triangles with ≥ $(min_count) observations"
+  rows = [(; name = "P(denial)", style, panels = [
+    (; title = "Observed denial rate", fill! = face_fill(P, F, obs_rate, style; subtitle = sub)),
+    (; title = "Mean fitted probability", fill! = face_fill(P, F, pred_rate, style; subtitle = sub)),
+  ])]
+  return E._map_grid(model, rows; buffer)
 end
 
 """
@@ -983,35 +989,44 @@ end
 # Stages
 #
 
-function stage_cv(case, data, mesh, penalty, opts, cv_opts, seed)
+function stage_cv(pcase, data, mesh, penalty, opts, cv_opts, seed)
   (; y, X, XN, S) = data
-  @info "$(case): cross validation over lambda ∈ $(collect(cv_opts.grid_lambda))"
+  @info "$(pcase): cross validation (MM) over lambda ∈ $(collect(cv_opts.grid_lambda))"
   timed = @timed SR.cv(VertexGLM, y, X, S, mesh;
     XN, rng = Xoshiro(seed), family = Binomial(), link = LogitLink(), penalty, opts..., cv_opts...)
   # Drop the n-sized index vectors; keep the scores and settings (`plot_cv` uses them).
   res = merge(Base.structdiff(timed.value, NamedTuple{(:idx_cv, :idx_tes)}), (; time = timed.time))
   i, m = res.best_lambda_index, length(res.grid_lambda)
   (i == 1 || i == m) &&
-    @warn "$(case): the CV choice lambda = $(res.best_lambda) is at the edge of the grid; widen `grid_lambda`."
+    @warn "$(pcase): the CV choice lambda = $(res.best_lambda) is at the edge of the grid; widen `grid_lambda`."
   all(res.conv_tra) ||
-    @warn "$(case): $(count(!, res.conv_tra)) of $(length(res.conv_tra)) CV fits did not converge."
-  return save_checkpoint(case, :cv, res)
+    @warn "$(pcase): $(count(!, res.conv_tra)) of $(length(res.conv_tra)) CV fits did not converge."
+  return save_checkpoint(pcase, :cv, res)
 end
 
 function stage_fit(case, data, mesh, spacing, penalty, lambda, opts)
   (; y, X, XN, S) = data
-  @info "$(case): fitting at lambda = $(lambda)"
+  nchunks = opts.nchunks
+  @info "$(case): fitting at lambda = $(lambda) with $(optimizer_label(opts.optimizer)), tol = $(opts.tol)"
   timed = @timed SR.fitmodel(VertexGLM, y, X, S, mesh;
     XN, family = Binomial(), link = LogitLink(), penalty, lambda, opts...)
-  (; iterations, model, negloglik, converged) = timed.value
+  (; iterations, model, converged) = timed.value
+  converged ||
+    @warn "$(case): did not converge in $(iterations) iterations; its time is time to maxiter, and DML is skipped."
+  acc = fit_accuracy(model; nchunks)
+  @info "$(case): $(iterations) iterations in $(round(timed.time / 60; digits = 2)) min; " *
+    "F/n = $(acc.objective), (1/n)‖∇F‖∞ = $(acc.gradient)"
   fit = (;
-    penalty = penalty_label(penalty), spacing,
+    penalty = penalty_label(penalty), optimizer = opts.optimizer, spacing,
     params = SR.param_all(model),            # (; B, beta_N, dispersion, lambda); B is p × V
     ids = SR.vertex_ids(model),              # triangulation id of each column of B
     locations = SR.vertex_locations(model),  # 2 × V, same column order
     nobs = SR.vertex_nobs(model),
-    iterations, converged, negloglik, time = timed.time,
-    decrement = model.state.decrement, lsfailure = model.state.lsfailure,
+    iterations, converged, time = timed.time,
+    negloglik = SR.eval_negloglik(model; nchunks),
+    acc.objective, acc.gradient,             # F/n and (1/n)‖∇F‖∞, see `fit_accuracy`
+    decrement = model.state.decrement,       # NaN for L-BFGS
+    lsfailure = model.state.lsfailure,
     fingerprint = data_fingerprint(data), opts,
     data.spatial_names, data.shared_names, data.standardization,
   )
@@ -1019,146 +1034,184 @@ function stage_fit(case, data, mesh, spacing, penalty, lambda, opts)
   return fit, model
 end
 
-function stage_bootstrap(case, data, model, opts, cv_opts, boot_opts, seed)
-  (; y, X, XN, S) = data
-  @info "$(case): bootstrap, $(boot_opts.replicates) replicates at $(boot_opts.undersmooth) × lambda"
-  timed = @timed SR.bootstrap(model, y, X, S, opts;
-    XN, rng = Xoshiro(seed + 1), cv_options = cv_opts, keep = true, progress = true, boot_opts...)
-  # Drop the model (it holds the data); keep the vertex ids and locations to align columns on reload.
-  boot = merge(Base.structdiff(timed.value, NamedTuple{(:model,)}),
-    (; ids = SR.vertex_ids(model), locations = SR.vertex_locations(model), time = timed.time))
-  return save_checkpoint(case, :bootstrap, boot)
+"""
+    stage_inference(case, model, opts, dml_opts, seed)
+
+Cross-fitted DML for the shared coefficients (`SR.inference(model; method = :dml)`). The
+training refits use `opts`, i.e. the case's own optimizer and tolerance. The fold labels
+depend only on `seed` and `n`, so every case uses the same folds. A fit that did not converge,
+or a refit that fails, is recorded (`ok = false`, with the `reason`) instead of stopping the
+benchmark.
+"""
+function stage_inference(case, model, opts, dml_opts, seed)
+  if !model.state.converged
+    @warn "$(case): the fit did not converge; skipping DML."
+    return save_checkpoint(case, :inference, (; ok = false, reason = "the fit did not converge", time = NaN))
+  end
+  @info "$(case): DML inference, $(dml_opts.folds) folds"
+  t0 = time()
+  ci = try
+    SR.inference(model; method = :dml, dml_opts..., options = opts,
+      rng = Xoshiro(seed + 1), keep = true, progress = true)
+  catch e
+    e isa InterruptException && rethrow()
+    reason = sprint(showerror, e)
+    @warn "$(case): DML failed: $(reason)"
+    return save_checkpoint(case, :inference, (; ok = false, reason, time = time() - t0))
+  end
+  elapsed = time() - t0
+  @info "$(case): DML condition number $(ci.condition); largest projection imbalance " *
+    "$(maximum(d.imbalance for d in ci.diagnostics))"
+  # `beta_N` repeats estimate/se/lb/ub; `fold_coefficients` (keep = true) allows reusing the
+  # training fits with `folds = fold_ids`.
+  res = merge(Base.structdiff(ci, NamedTuple{(:method, :beta_N)}), (; ok = true, reason = "", time = elapsed))
+  return save_checkpoint(case, :inference, res)
 end
 
 """
-    stage_report(case, data, mesh, model, fit, cvres, boot; seed, npop = 5000)
+    stage_report(case, data, model, fit, ci; seed)
 
-Figures (saved as `figures/<case>_<name>.pdf`) and the numbers for the tables. Maps show the
+Figures (saved as `figures/<case>_<name>.pdf`) and the rows of the tables. Maps show the
 plain boundary (`overlay_boundary!`), since the mesh covers Lake Michigan.
 """
-function stage_report(case, data, mesh, model, fit, cvres, boot;
+function stage_report(case, data, model, fit, ci;
     seed,
-    npop = 5000,
   )
   #
   (; y, X, XN, S, spatial_names, shared_names) = data
-  n = length(y)
   figpath(name) = joinpath("figures", "$(case)_$(name).pdf")
   savemap(name, fig) = save(figpath(name), overlay_boundary!(fig))
 
-  # Validation score against lambda, with the CV choice.
-  save(figpath("cv"), SR.plot_cv(cvres))
-
-  # Coefficient surfaces β(s): lower bound, estimate and upper bound per row, on one scale.
+  # Coefficient surfaces β(s), estimates only: the spatial effects are nuisance parameters.
   savemap("coefficients",
-    SR.plot_coefficients(model; boot, coef = 1:length(spatial_names), names = spatial_names, buffer = false))
+    SR.plot_coefficients(model; coef = 1:length(spatial_names), names = spatial_names, buffer = false))
 
-  # Vertices without data (open circles): their values are set by the penalty.
-  savemap("vertices", SR.plot_vertices(model; coef = 1, name = spatial_names[1], buffer = false))
-
-  # Predicted denial probability, with bootstrap bounds, for a reference applicant: continuous
-  # covariates at their mean (0 after standardizing), dummies at baseline (Conventional, NHL,
-  # White, Male, <25). The reference applicant is the baseline of both Race (White) and
-  # Ethnicity (NHL); each other level is the same applicant with that one dummy set.
-  x = [name == "(Intercept)" ? 1.0 : 0.0 for name in spatial_names]
-  xN = zeros(length(shared_names))
-  savemap("prediction_reference", SR.plot_prediction(model, x; xN, boot, buffer = false))
-  for (factor, levels) in (("Race", ("Asian", "AA")), ("Ethnicity", ("HL",)))
-    for level in levels
-      j = findfirst(==("$(factor): $(level)"), shared_names)
-      if isnothing(j)
-        @warn "$(case): no shared column $(repr("$(factor): $(level)")); skipping its prediction map."
-        continue
-      end
-      xN_level = copy(xN); xN_level[j] = 1.0
-      savemap("prediction_$(lowercase(factor))$(level)",
-        SR.plot_prediction(model, x; xN = xN_level, boot, buffer = false))
-    end
-  end
-
-  # Population-average denial probability: the national applicant pool (a random subsample of
-  # `npop`) placed at each location, so composition differences between regions drop out.
-  ip = sort!(randperm(Xoshiro(seed + 3), n)[1:min(n, npop)])
-  population = population_means_ci(model, boot, X[ip, :], XN[ip, :])
-  savemap("prediction_population", plot_population_mean(model, population))
-
-  # Spatial calibration: mean (observed - predicted) per triangle; scales to the full data.
-  savemap("residuals_response",
-    SR.plot_residuals(model, y, X, S; XN, kind = :response, aggregate = :triangle, buffer = false))
+  # Fitted probabilities on the observed data against the observed denial rate.
+  phat = SR.predict(model, X, S; XN)
+  savemap("prediction", plot_observed_predicted(model, S, y, phat))
 
   # Randomized PIT residuals: histogram + Q-Q plot, and a calibrated map per triangle.
-  phat = SR.predict(model, X, S; XN)
   z = SR.pit_residuals(model, y, X, S; XN, rng = Xoshiro(seed + 2))
   save(figpath("pit"), plot_pit_diagnostics(z; rng = Xoshiro(seed)))
   savemap("residuals_pit", plot_pit_map(model, S, z))
 
-  # Semivariograms of the data, the response residuals and the PIT residuals. S is in degrees
-  # (lon/lat), and many observations share a tract centroid, so expect a nugget in the first bin.
-  sv = semivariogram_panels(S, y, y .- phat, z; rng = Xoshiro(seed), npoints = 25_000)
-  save(figpath("semivariogram"), plot_semivariograms(sv))
-
-  stats = statistics(mesh)
-  summary = (;
-    mesh = mesh_label(fit.spacing),
-    penalty = fit.penalty,
-    triangles = stats.num_solid_triangles,
-    vertices = stats.num_solid_vertices,
-    vertices_with_data = count(>(0), SR.vertex_nobs(model)),
-    n,
-    p_spatial = size(X, 2),
-    p_shared = size(XN, 2),
-    lambda = fit.params.lambda,
-    cv_minutes = cvres.time / 60,
-    fit_minutes = fit.time / 60,
-    boot_minutes = boot.time / 60,
-    iterations = fit.iterations,
-    converged = fit.converged,
-    negloglik = fit.negloglik,
-    negloglik_per_obs = fit.negloglik / n,
-    brier = mean(abs2, y .- phat),
-    pit_mean = mean(z),   # ≈ 0 under the model
-    pit_sd = std(z),      # ≈ 1 under the model
-    replicates = boot.replicates,
-    undersmooth = boot.undersmooth,
-  )
-  shared = (; variable = shared_names, boot.beta_N.estimate, boot.beta_N.bias, boot.beta_N.lb, boot.beta_N.ub)
+  penalty, optimizer = fit.penalty, optimizer_label(fit.optimizer)
+  regression = map(eachindex(shared_names)) do j
+    (; Penalty = penalty, Optimizer = optimizer, Term = shared_names[j],
+      Estimate = ci.ok ? ci.estimate[j] : missing, SE = ci.ok ? ci.se[j] : missing,
+      lb = ci.ok ? ci.lb[j] : missing, ub = ci.ok ? ci.ub[j] : missing)
+  end
   calibration = Tables.columntable(calibration_table(y, phat))
-
-  return save_checkpoint(case, :report,
-    (; summary, shared, calibration, semivariogram = sv, population, alpha = boot.alpha))
+  diagnostics = (; brier = mean(abs2, y .- phat),
+    pit_mean = mean(z),   # ≈ 0 under the model
+    pit_sd = std(z))      # ≈ 1 under the model
+  @info "$(case): Brier score $(diagnostics.brier); PIT mean $(diagnostics.pit_mean), sd $(diagnostics.pit_sd)"
+  return (; regression, calibration, diagnostics)
 end
 
-function run_case(data, mesh, spacing, penalty;
+# Fit, inference and report for one (penalty, optimizer) at the CV lambda.
+function run_case(data, mesh, spacing, penalty, lambda;
     start,
     opts,
-    cv_opts,
-    boot_opts,
+    dml_opts,
     seed,
     warmed,
   )
   #
-  case = case_name(penalty, spacing)
-  runs(stage) = findfirst(==(stage), STAGES) >= findfirst(==(start), STAGES)
+  case = case_name(penalty, opts.optimizer, spacing)
 
-  cvres = runs(:cv) ? stage_cv(case, data, mesh, penalty, opts, cv_opts, seed) : load_checkpoint(case, :cv)
-
-  if runs(:fit)
+  if runs(start, :fit)
     warmup!(warmed, data, mesh, penalty, opts, seed)
-    fit, model = stage_fit(case, data, mesh, spacing, penalty, cvres.best_lambda, opts)
+    fit, model = stage_fit(case, data, mesh, spacing, penalty, lambda, opts)
   else
     fit = load_checkpoint(case, :fit)
-    isapprox(fit.params.lambda, cvres.best_lambda) ||
-      @warn "$(case): the fit checkpoint used lambda = $(fit.params.lambda), but CV chose $(cvres.best_lambda)."
-    model = restore_model(fit, data, mesh, penalty, opts)
+    fit.optimizer == opts.optimizer || throw(ArgumentError(
+      "$(case): the checkpoint is for optimizer $(fit.optimizer), not $(opts.optimizer)."))
+    isapprox(fit.params.lambda, lambda) ||
+      @warn "$(case): the fit checkpoint used lambda = $(fit.params.lambda), but CV chose $(lambda)."
+    model = restore_model(fit, data, mesh, penalty)
   end
 
-  boot = if runs(:bootstrap)
-    stage_bootstrap(case, data, model, opts, cv_opts, boot_opts, seed)
-  else
-    align_bootstrap(load_checkpoint(case, :bootstrap), model)
-  end
+  # The options the fit actually used, so the DML refits match it even after a restore.
+  ci = runs(start, :inference) ? stage_inference(case, model, fit.opts, dml_opts, seed) :
+    load_checkpoint(case, :inference)
 
-  return stage_report(case, data, mesh, model, fit, cvres, boot; seed)
+  timed = @timed stage_report(case, data, model, fit, ci; seed)
+  report = save_checkpoint(case, :report, merge(timed.value, (; time = timed.time)))
+  return (; fit, ci, report)
+end
+
+# CV with MM, then both optimizers at the CV lambda.
+function run_penalty(data, mesh, spacing, penalty;
+    start,
+    opts,
+    optimizers,
+    epsilon,
+    cv_opts,
+    dml_opts,
+    seed,
+    warmed,
+  )
+  #
+  pcase = penalty_case(penalty, spacing)
+  # CV goes through the package's MM loop; it gets the MM tolerance but not the `optimizer` key.
+  cv_fit_opts = merge(opts, Base.structdiff(optimizers.mm, NamedTuple{(:optimizer,)}))
+  cvres = runs(start, :cv) ? stage_cv(pcase, data, mesh, penalty, cv_fit_opts, cv_opts, seed) :
+    load_checkpoint(pcase, :cv)
+  save(joinpath("figures", "$(pcase)_cv.pdf"), SR.plot_cv(cvres))
+  lambda = cvres.best_lambda
+
+  mm = run_case(data, mesh, spacing, penalty, lambda;
+    start, opts = merge(opts, optimizers.mm), dml_opts, seed, warmed)
+
+  # L-BFGS stops on ‖∇F‖∞ ≤ tol; by default at the accuracy MM reached.
+  eps = something(epsilon, mm.fit.gradient)
+  isfinite(eps) && eps > 0 || throw(ArgumentError("Invalid L-BFGS tolerance epsilon = $(eps)."))
+  if !mm.fit.converged && isnothing(epsilon)
+    @warn "$(pcase): MM did not converge; L-BFGS is held to the accuracy MM reached at maxiter."
+  end
+  lbfgs = run_case(data, mesh, spacing, penalty, lambda;
+    start, opts = merge(opts, optimizers.lbfgs, (; tol = length(data.y) * eps)), dml_opts, seed, warmed)
+
+  cases = (mm, lbfgs)
+  runtime = [runtime_row(c, i == 1 ? cvres.time : missing) for (i, c) in enumerate(cases)]
+  return (; cases, runtime, comparison = comparison_row(mm, lbfgs))
+end
+
+minutes(t) = ismissing(t) || isnan(t) ? missing : round(t / 60; digits = 2)
+
+function runtime_row(c, cv_time)
+  return (;
+    Penalty = c.fit.penalty,
+    Optimizer = optimizer_label(c.fit.optimizer),
+    lambda = c.fit.params.lambda,
+    tol = c.fit.opts.tol,
+    cv_minutes = minutes(cv_time),        # CV runs once per penalty, with MM
+    fit_minutes = minutes(c.fit.time),
+    dml_minutes = minutes(c.ci.time),     # all DML folds, refits included
+    report_minutes = minutes(c.report.time),
+    iterations = c.fit.iterations,
+    converged = c.fit.converged,
+    objective = round(c.fit.objective; sigdigits = 10),   # F/n
+    gradient = round(c.fit.gradient; sigdigits = 3),      # (1/n)‖∇F‖∞
+  )
+end
+
+# How far apart the two optimizers end up on the same problem (L-BFGS minus MM).
+function comparison_row(mm, lbfgs)
+  a, b = mm.fit, lbfgs.fit
+  perm = indexin(a.ids, b.ids)
+  any(isnothing, perm) && throw(ArgumentError("The MM and L-BFGS fits use different meshes."))
+  both = mm.ci.ok && lbfgs.ci.ok
+  return (;
+    Penalty = a.penalty,
+    lambda = a.params.lambda,
+    objective_diff = b.objective - a.objective,
+    max_abs_diff_B = maximum(abs, b.params.B[:, perm] .- a.params.B),
+    max_abs_diff_beta_N = maximum(abs, b.params.beta_N .- a.params.beta_N),
+    max_abs_diff_estimate = both ? maximum(abs, lbfgs.ci.estimate .- mm.ci.estimate) : missing,
+    max_rel_diff_se = both ? maximum(abs.(lbfgs.ci.se .- mm.ci.se) ./ mm.ci.se) : missing,
+  )
 end
 
 function write_table(path, tbl)
@@ -1169,72 +1222,106 @@ function write_table(path, tbl)
   return path
 end
 
+fmt3(x) = ismissing(x) ? missing : round(x; digits = 3)
+ci_string(lb, ub) = ismissing(lb) ? missing : @sprintf("[%.3f, %.3f]", lb, ub)
+
 """
-    run_yu2025(; start = :cv, penalties, spacing = DEFAULT_SPACING,
-      opts = DEFAULT_OPTS, cv_opts = DEFAULT_CV, boot_opts = DEFAULT_BOOT, seed = 1903)
+    run_yu2025(; start = :cv, penalties, spacing = DEFAULT_SPACING, epsilon = nothing,
+      opts = DEFAULT_OPTS, optimizers = OPTIMIZERS, cv_opts = DEFAULT_CV,
+      dml_opts = DML_OPTS, seed = 1903)
 
-Full-data benchmark on the mesh from `initialize(; spacing)`. For each penalty, run the stages
-from `start` on (see `STAGES`; earlier stages are loaded from `models/`), then write, with
-`<mesh>` = `min_spacing=<spacing>`:
+Full-data benchmark of MM against L-BFGS (joint updates, MM Jacobi preconditioner) on the mesh
+from `initialize(; spacing)`. For each penalty, CV chooses lambda once with MM; both optimizers
+are fitted at that lambda, and the shared coefficients get marginal intervals from 5-fold
+cross-fitted DML. Stages run from `start` on (see `STAGES`; earlier stages are loaded from
+`models/`).
 
-- `tables/HMDA_full_<mesh>_summary.txt`: one row per penalty (size, lambda, timings,
-  convergence, fit, PIT mean and sd);
-- `tables/HMDA_full_<mesh>_shared.txt`: shared coefficients, with columns
-  `<penalty> estimate`, `<penalty> lower` and `<penalty> upper` (the basic `1 - alpha`
-  bootstrap interval) for each penalty;
-- `tables/HMDA_full_<mesh>_calibration.txt`: decile calibration for each penalty;
-- `figures/HMDA_full_<penalty>_<mesh>_*.pdf`: `cv`, `coefficients` (surfaces with bounds),
-  `vertices`, `prediction_{reference,raceAsian,raceAA,ethnicityHL,population}` (with bounds;
-  `reference` is the White, NHL applicant), `residuals_response`,
-  `residuals_pit`, `pit` (histogram and Q-Q plot), `semivariogram`;
-- `models/HMDA_full_<penalty>_<mesh>_{cv,fit,bootstrap,report}.jld2`: the checkpoints.
+L-BFGS stops when `(1/n)‖∇F‖∞ ≤ epsilon`. With `epsilon = nothing` (default) it is the value
+the MM fit reaches, so both stop at the same accuracy. The DML training folds hold about
+`(K - 1)/K` of the data, so the same absolute tolerance is slightly looser per observation there.
+
+Writes, with `<mesh>` = `min_spacing=<spacing>`:
+
+- `tables/HMDA_full_<mesh>_regression.txt`: `Penalty, Optimizer, Term, Estimate, SE, 95% CI`
+  for the shared coefficients, on the standardized log-odds scale; `Estimate` is the
+  cross-fitted DML estimate;
+- `tables/HMDA_full_<mesh>_runtime.txt`: per case, lambda, tolerance, CV / fit / DML / report
+  minutes, iterations, convergence, `objective` = F/n and `gradient` = (1/n)‖∇F‖∞;
+- `tables/HMDA_full_<mesh>_comparison.txt`: per penalty, L-BFGS minus MM: F/n, largest
+  coefficient differences, largest DML estimate difference and relative SE difference;
+- `tables/HMDA_full_<mesh>_calibration.txt`: decile calibration for each case;
+- `figures/HMDA_full_<penalty>_<mesh>_cv.pdf`, and per case
+  `figures/HMDA_full_<penalty>_<optimizer>_<mesh>_*.pdf`: `coefficients` (estimates),
+  `prediction` (observed rate and mean fitted probability per triangle), `pit` (histogram and
+  Q-Q plot), `residuals_pit`;
+- `models/`: the checkpoints.
 
 Examples:
 
     HMDA.run_yu2025()                                  # everything
     HMDA.run_yu2025(start = :fit)                      # reuse the CV lambda
-    HMDA.run_yu2025(start = :bootstrap)                # reuse the fitted parameters
+    HMDA.run_yu2025(start = :inference)                # reuse the fitted parameters
     HMDA.run_yu2025(start = :report)                   # only redraw tables and figures
-    HMDA.run_yu2025(start = :report, penalties = (L2Squared(),))
+    HMDA.run_yu2025(start = :fit, epsilon = 1e-7)      # fixed L-BFGS accuracy
 """
 function run_yu2025(;
     start::Symbol = :cv,
     penalties = (L2Squared(), L1Approx(sqrt(1e-4))),
     spacing = DEFAULT_SPACING,
+    epsilon = nothing,
     opts = DEFAULT_OPTS,
+    optimizers = OPTIMIZERS,
     cv_opts = DEFAULT_CV,
-    boot_opts = DEFAULT_BOOT,
+    dml_opts = DML_OPTS,
     seed = 1903,
   )
+  # Add nchunks to optimizer options
+  opts = (; opts..., nchunks = Threads.nthreads(), )
   start in STAGES || throw(ArgumentError("start must be one of $(STAGES); got $(repr(start))."))
-  haskey(opts, :lambda) && throw(ArgumentError("`lambda` is chosen by cross validation; remove it from `opts`."))
+  for key in (:lambda, :tol, :optimizer, :family, :link, :penalty, :XN)
+    haskey(opts, key) && throw(ArgumentError("Remove `$(key)` from `opts`; it is set per optimizer or by the benchmark."))
+  end
   mkpath.(("tables", "figures", "models"))
 
   mesh = get_mesh(; spacing)
   isfile(overlay_path()) || throw(ArgumentError("No $(overlay_path()); run `initialize()` first."))
   data = prepare_data(mesh)
-  warmed = Set{DataType}()
-  reports = [run_case(data, mesh, spacing, penalty; start, opts, cv_opts, boot_opts, seed, warmed)
+  stats = statistics(mesh)
+  @info "Mesh $(mesh_label(spacing)): $(stats.num_solid_triangles) triangles, $(stats.num_solid_vertices) vertices; " *
+    "n = $(length(data.y)), $(size(data.X, 2)) spatial and $(size(data.XN, 2)) shared columns"
+
+  warmed = Set{Tuple{DataType,Symbol}}()
+  results = [run_penalty(data, mesh, spacing, penalty;
+               start, opts, optimizers, epsilon, cv_opts, dml_opts, seed, warmed)
              for penalty in penalties]
-  labels = [r.summary.penalty for r in reports]
+  cases = [c for r in results for c in r.cases]
   prefix = joinpath("tables", "HMDA_full_$(mesh_label(spacing))")
 
-  summary = DataFrame([r.summary for r in reports])
-  write_table("$(prefix)_summary.txt", summary)
-  all(summary.converged) ||
+  # Regression table: shared coefficients, standardized log-odds scale.
+  rows = [row for c in cases for row in c.report.regression]
+  regression = DataFrame(
+    "Penalty" => [r.Penalty for r in rows],
+    "Optimizer" => [r.Optimizer for r in rows],
+    "Term" => [r.Term for r in rows],
+    "Estimate" => [fmt3(r.Estimate) for r in rows],
+    "SE" => [fmt3(r.SE) for r in rows],
+    "$(round(Int, 100 * (1 - dml_opts.alpha)))% CI" => [ci_string(r.lb, r.ub) for r in rows],
+  )
+  write_table("$(prefix)_regression.txt", regression)
+
+  runtime = DataFrame(Tables.dictrowtable([row for r in results for row in r.runtime]))
+  write_table("$(prefix)_runtime.txt", runtime)
+  all(runtime.converged) ||
     @warn "Not every fit converged; their timings are time to maxiter = $(opts.maxiter)."
+  failed = [c for c in cases if !c.ci.ok]
+  isempty(failed) || @warn "DML has no intervals for: " *
+    join(("$(c.fit.penalty) $(optimizer_label(c.fit.optimizer)) ($(c.ci.reason))" for c in failed), "; ")
 
-  # Three columns per penalty; the penalty prefix keeps the names unique across penalties.
-  shared = DataFrame(variable = data.shared_names)
-  for (label, r) in zip(labels, reports)
-    shared[!, "$(label) estimate"] = round.(r.shared.estimate; digits = 3)
-    shared[!, "$(label) lower"] = round.(r.shared.lb; digits = 3)
-    shared[!, "$(label) upper"] = round.(r.shared.ub; digits = 3)
-  end
-  write_table("$(prefix)_shared.txt", shared)
+  comparison = DataFrame(Tables.dictrowtable([r.comparison for r in results]))
+  write_table("$(prefix)_comparison.txt", comparison)
 
-  calibration = reduce(vcat,
-    [insertcols(DataFrame(r.calibration), 1, :penalty => label) for (label, r) in zip(labels, reports)])
+  calibration = reduce(vcat, [insertcols(DataFrame(c.report.calibration), 1,
+      :Penalty => c.fit.penalty, :Optimizer => optimizer_label(c.fit.optimizer)) for c in cases])
   write_table("$(prefix)_calibration.txt", calibration)
   return nothing
 end
