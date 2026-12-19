@@ -14,7 +14,7 @@ using LinearAlgebra, Random, Statistics, Distributions, GLM
 using DelaunayTriangulation
 using SpatialRegression
 using CairoMakie
-using DataFrames, PrettyTables, CategoricalArrays
+using DataFrames, PrettyTables, CategoricalArrays, Printf
 using JLD2
 using SpatialRegression: L2Squared, L1Approx, AsymmetricLaplace, ALD
 using SparseArrays
@@ -242,84 +242,182 @@ function plot_meshes()
   return nothing
 end
 
-function plot_fitted(datasets; markersize = 4.0, kwargs...)
-  global MODEL_DIR, LABEL_FONTSIZE, SCALE_FACTOR
-  @assert length(datasets) == 1
-  dataset_name = datasets |> first
-
-  _models, mesh_dims = String[], String[]
-  dataset_name = basename(dataset_name) |> splitext |> first
-  fn = first(split(dataset_name, "_mesh-"))
-  for model_file in filter(contains(fn), readdir(MODEL_DIR))
-    push!(_models, model_file)
-    push!(mesh_dims, extract_mesh_id(model_file))
+# Per-family colour treatment. The colour range is built from the truth + fitted
+# means (NOT from observed y), so the fits use the full colormap.
+function family_style(family_name, mu, fits)
+  vals = vcat(mu, fits...)
+  if family_name == "Normal"
+    # Diverging, centred at 0
+    m = maximum(abs, vals)
+    return (; colormap = :vik, colorscale = identity,
+      colorrange = (-m, m), ticks = Makie.automatic)
+  elseif family_name == "Binomial"
+    # Sequential on the probability scale
+    return (; colormap = :devon, colorscale = identity,
+      colorrange = (0.0, 1.0), ticks = 0:0.2:1)
+  else
+    # Poisson: mass near zero -> sqrt colour scale
+    vmax = maximum(vals)
+    ticks = filter(≤(vmax), [0, 1, 2, 5, 10, 15, 20, 30, 50, 100])
+    return (; colormap = :devon, colorscale = sqrt,
+      colorrange = (0.0, vmax), ticks = ticks)
   end
+end
 
-  unique!(mesh_dims)
-  sort!(_models, by = extract_penalty)
-  sort!(_models, by = extract_mesh_triangles)
+function triangle_axis(cell, xlims, ylims)
+  ax = Axis(cell; limits = (xlims, ylims))
+  hidedecorations!(ax)
+  hidespines!(ax)
+  b = boundary()
+  lines!(ax, b.x, b.y; color = :black, linewidth = 0.4)
+  return ax
+end
 
-  local W = 400
-  local H = 400
-  local NCOL = length(mesh_dims)
-  local NROW = 1 + div(length(_models), NCOL)
+function plot_consolidated(scenarios;
+    width_cm      = 8.7,   # figure width, in cm
+    fontsize      = 7,     # label font size
+    ticklabelsize = 6,     # colorbar ticks
+    markersize    = 0.6,   # in pt
+    rasterize     = 8,     # 8 x 72 = 576 dpi for the scatter layers
+  )
+  global DATA_DIR, MODEL_DIR
+  PENALTIES = ["Ridge", "L1Smooth"]
+  CM = 72 / 2.54   # points per cm (saved with pt_per_unit = 1)
 
-  models = reshape(_models, NROW - 1, NCOL)
+  # Axis limits: the triangle's bounding box plus a small margin so the outline
+  # is not clipped. Panel height/width follows from these to keep data aspect 1.
+  TRI_XLIMS = (-0.89, 0.89)
+  TRI_YLIMS = (-0.53, 1.03)
+  TRI_RATIO = (TRI_YLIMS[2] - TRI_YLIMS[1]) / (TRI_XLIMS[2] - TRI_XLIMS[1])
+  panel(cell) = triangle_axis(cell, TRI_XLIMS, TRI_YLIMS)
 
-  # Initialize figure with column labels
-  fig = Figure(size = (W * NCOL, H * NROW))
-  Label(fig[2,1], "Observed", font = :bold, fontsize = LABEL_FONTSIZE, rotation = pi/2, tellheight = false)
+  # fixed geometry (in pt)
+  # Columns: 1 block label | 2 sub-label | 3:5 families
+  # Rows:    1 family header | 2:3 Reference | 4:5 Ridge | 6:7 L1Smooth | 8 colourbars
+  pad    = 2
+  lab_w  = 9                    # width of a rotated 7-pt label column
+  cgaps  = (2, 4, 3, 3)         # gaps after columns 1, 2, 3, 4
+  pw     = (width_cm * CM - 2pad - 2lab_w - sum(cgaps)) / 3   # panel width
+  ph     = pw * TRI_RATIO                                     # panel height
 
-  cmap = :lightrainbow
-  cr = Observable((0.0, 1.0))
+  ref_rows = 2:3
+  pen_rows = Dict("Ridge" => 4:5, "L1Smooth" => 6:7)
+  cbar_row = 8
 
-  # Retrieve data
-  y, X, S = load_data(dataset_name*".jld2", "y", "X", "S")
+  fig = Figure(;
+    size = (width_cm * CM, 16 * CM),   # height is trimmed by resize_to_layout!
+    fontsize,
+    figure_padding = (pad, pad, pad, pad),
+  )
 
-  # Update minimum and maximum values for color scale
-  ymin, ymax = cr[]
-  cr[] = (min(minimum(y), ymin), max(maximum(y), ymax))
+  # row label helpers
+  rowlabel(rows, text; kw...) = Label(fig[rows, 1], text;
+    rotation = pi/2,
+    font = :bold,
+    tellheight = false,
+    kw...
+  )
+  sublabel(row, text) = Label(fig[row, 2], text;
+    rotation = pi/2,
+    tellheight = false
+  )
 
-  # Predictions
-  for k in axes(models, 2)
-    # Add a panel for observed data
-    ax = Axis(fig[2,1+k]; aspect = 1)
-    scatter!(ax, S[1,:], S[2,:];
-      color = y,
-      colormap = cmap,
-      colorrange = cr,
-      markersize,
-      rasterize = SCALE_FACTOR,
-      kwargs...
-    )
+  # add row labels
+  rowlabel(ref_rows, "Reference")
+  for pen in PENALTIES
+    rowlabel(pen_rows[pen], pen)
+  end
+  sublabel(ref_rows[1], "Observed")
+  sublabel(ref_rows[2], "Truth")
 
-    for j in axes(models, 1)
-      model_name = models[j,k]
-      model, mesh, metadata = load_model(model_name, "model", "mesh", "metadata")
+  for (r, scenario) in enumerate(scenarios)
+    col = 2 + r
+    fam = string(nameof(typeof(scenario.family)))
 
-      # Add a row label with triangulation characteristics
-      Label(fig[1,1+k], get_tri_title(mesh), font = :bold, fontsize = LABEL_FONTSIZE, tellwidth = false)
+    # reference: data + ground truth
+    datafile = only(filter(startswith(scenario.name * "_"), readdir(DATA_DIR)))
+    y, X, S, H = load_data(datafile, "y", "X", "S", "H")
+    mu = mean.(H)
 
-      if k == 1
-        Label(fig[2+j,1], metadata.penalty_name, font = :bold, fontsize = LABEL_FONTSIZE, rotation = pi/2, tellheight = false)
-      end
+    # models
+    modelfiles = filter(startswith(scenario.name * "_"), readdir(MODEL_DIR))
+    # Drop the single-triangle mesh (3 vertices); keep the refined meshes.
+    tris = sort!(filter(>(1), unique(extract_mesh_triangles.(modelfiles))))
+    @assert length(tris) == 2 "expected 2 refined meshes, got $(tris)"
+    key(f) = (PENALTIES[extract_penalty(f)], extract_mesh_triangles(f))
+    bykey = Dict(key(f) => f for f in modelfiles)
 
-      yhat = SpatialRegression.predict(model, X, S; kind = :mean)
-      ymin, ymax = cr[]
-      cr[] = (min(minimum(yhat), ymin), max(maximum(yhat), ymax))
-      ax = Axis(fig[2+j,1+k]; aspect = 1)
-      scatter!(ax, S[1,:], S[2,:];
-        color = yhat,
-        colormap = cmap,
-        colorrange = cr,
-        markersize,
-        rasterize = SCALE_FACTOR,
-        kwargs...
-      )
+    fits, meshes = Dict(), Dict()
+    for pen in PENALTIES, t in tris
+      model, mesh = load_model(bykey[(pen, t)], "model", "mesh")
+      fits[(pen, t)] = SpatialRegression.predict(model, X, S; kind = :mean)
+      meshes[t] = mesh
     end
+
+    st = family_style(fam, mu, collect(values(fits)))
+    sc_kw = (; colormap = st.colormap, colorscale = st.colorscale,
+      colorrange = st.colorrange, markersize, strokewidth = 0, rasterize)
+    cmap_colors = to_colormap(st.colormap)
+
+    # colum header
+    Label(fig[1, col], "$('A' + r - 1)  $(fam)"; font = :bold, tellwidth = false)
+
+    # REFERENCE
+    # Observed y can exceed the colour range (Normal noise, Poisson counts):
+    # clip to the end colours so the scale is set by the means.
+    ax = panel(fig[ref_rows[1], col])
+    scatter!(ax, S[1, :], S[2, :]; color = y, sc_kw...,
+      lowclip = first(cmap_colors), highclip = last(cmap_colors))
+    ax = panel(fig[ref_rows[2], col])
+    scatter!(ax, S[1, :], S[2, :]; color = mu, sc_kw...)
+
+    # FITTED
+    local last_plot
+    for pen in PENALTIES, (k, t) in enumerate(tris)
+      row = pen_rows[pen][k]
+      ax = panel(fig[row, col])
+      last_plot = scatter!(ax, S[1, :], S[2, :]; color = fits[(pen, t)], sc_kw...)
+
+      if r == 1   # sub-label: mesh size, once per row
+        nv = statistics(meshes[t]).num_solid_vertices
+        sublabel(row, "$(nv) vertices")
+      end
+    end
+
+    # One horizontal colourbar per family, under its column.
+    # Ticks are in data units.
+    Colorbar(fig[cbar_row, col], last_plot;
+      vertical = false,
+      flipaxis = false,
+      ticks = st.ticks,
+      ticklabelsize,
+      height = 4,
+      width = Relative(0.9),
+      ticksize = 2,
+      tickwidth = 0.5,
+      spinewidth = 0.5
+    )
   end
 
-  Colorbar(fig[2:(1+NROW), 2+NCOL], colormap = cmap, colorrange = cr, vertical = true)
+  # sizes and spacing
+  colsize!(fig.layout, 1, Fixed(lab_w))
+  colsize!(fig.layout, 2, Fixed(lab_w))
+  for c in 3:5
+    colsize!(fig.layout, c, Fixed(pw))
+  end
+  for row in 2:7
+    rowsize!(fig.layout, row, Fixed(ph))
+  end
+  for (c, g) in enumerate(cgaps)
+    colgap!(fig.layout, c, g)
+  end
+
+  rowgap!(fig.layout, 2)    # tight inside blocks
+  rowgap!(fig.layout, 3, 6) # Reference | Ridge
+  rowgap!(fig.layout, 5, 6) # Ridge | L1Smooth
+  rowgap!(fig.layout, 7, 4) # L1Smooth | colourbars
+
+  resize_to_layout!(fig)    # width stays width_cm; height shrinks to fit
   return fig
 end
 #
@@ -524,57 +622,76 @@ function table_summary(; coef_kwargs = (;))
   return tbl
 end
 
-function fancy_table(df)
-  # Sort for cleaner grouping
-  df.family = categorical(df.family, ordered = true, levels = ["Normal", "Binomial", "Poisson"])
-  df.penalty = categorical(df.penalty, ordered = true, levels = ["Ridge", "L1Smooth"])
-  sort!(df, [:family, :penalty, :vertices])
+function fancy_table(df; io = stdout)
+  FAMILIES  = ["Normal", "Binomial", "Poisson"]
+  PENALTIES = ["Ridge", "L1Smooth"]
 
-row_groups = [
-    10  => "Binomial — L1Smooth",
-    7   => "Binomial — Ridge",
-    4   => "Normal — L1Smooth",
-    1   => "Normal — Ridge",
-    16  => "Poisson — L1Smooth",
-    13  => "Poisson — Ridge",
-]
+  # Work on a copy; order rows family -> mesh size -> penalty so each
+  # Ridge/L1Smooth pair sits together.
+  d = copy(df)
+  d.family  = categorical(string.(d.family),  ordered = true, levels = FAMILIES)
+  d.penalty = categorical(string.(d.penalty), ordered = true, levels = PENALTIES)
+  sort!(d, [:family, :vertices, :penalty])
 
-# Booktabs-style format
-table_format = LatexTableFormat(
-    horizontal_line_at_beginning = true,
-    horizontal_line_after_column_labels = true,
-    horizontal_lines_at_data_rows = :none,
-    vertical_lines_at_data_columns = :none,
-)
+  # RMSE0 depends only on the family (true mean vs y).
+  # Report it once per family.
+  rmse0 = Dict{String,Float64}()
+  for fam in FAMILIES
+    vals = d.rmse0[string.(d.family) .== fam]
+    isempty(vals) && continue
+    @assert all(≈(first(vals)), vals) "RMSE0 should be constant within $(fam)"
+    rmse0[fam] = first(vals)
+  end
 
-pretty_table(
-    select(df, Not([:family, :penalty]));   # remove redundant columns
+  # Pre-formatted cells (7 columns). Vertices shown on the Ridge row only;
+  # dispersion RMSE only exists for Normal ("--" renders as an en dash).
+  n = nrow(d)
+  M = Matrix{Any}(undef, n, 7)
+  for (i, row) in enumerate(eachrow(d))
+    fam, pen = string(row.family), string(row.penalty)
+    M[i, 1] = pen == "Ridge" ? string(row.vertices) : ""
+    M[i, 2] = pen
+    M[i, 3] = string(row.itr)
+    M[i, 4] = @sprintf("%.2f", row.sec)
+    M[i, 5] = @sprintf("%.3f", row.rmse1)
+    M[i, 6] = @sprintf("%.3f", row.rmse2)
+    M[i, 7] = fam == "Normal" ? @sprintf("%.3f", row.rmse3) : "--"
+  end
+
+  # One group label per family, placed at the family's first row.
+  row_groups = Pair{Int,String}[]
+  for i in 1:n
+    if i == 1 || d.family[i] != d.family[i-1]
+      fam = string(d.family[i])
+      r0  = @sprintf("%.3f", rmse0[fam])
+      push!(row_groups,
+        i => "$(fam) (RMSE0 = $(r0))")
+    end
+  end
+
+  # Disable \textbf{} and \textit{}
+  style = LatexTableStyle(
+    first_line_column_label        = String[],
+    column_label                   = String[],
+    first_line_merged_column_label = String[],
+    merged_column_label            = String[],
+    row_group_label                = String[],
+  )
+
+  pretty_table(io, M;
     backend = :latex,
-
-    table_format = table_format,
-
+    table_format = latex_table_format__booktabs,
     column_labels = [
-        "Vertices",
-        "Triangles",
-        "Itrations",
-        "Time (s)",
-        "RMSE0",
-        "RMSE1",
-        "RMSE2",
-        "RMSE3",
+      ["", "", "", "", "RMSE", "", ""],
+      ["Vertices", "Penalty", "Iterations", "Time (s)",
+        LatexCell("\$y\$"), LatexCell("\$\\beta\$"), LatexCell("\$\\phi\$")],
     ],
-
-    formatters = [
-        fmt__printf("%.2f", [4]),
-        fmt__printf("%.3f", [5, 6, 7, 8]),
-    ],
-
-    alignment = [
-        :r, :r, :r, :r, :r, :r, :r, :r
-    ],
-
+    merge_column_label_cells = [MergeCells(1, 5, 3, "RMSE", :c)],
+    alignment = [:r, :l, :r, :r, :r, :r, :r],
     row_group_labels = row_groups,
-)
+    style
+  )
+  return nothing
 end
 #
 # MAIN FUNCTIONS
@@ -646,12 +763,11 @@ function run_balanced(; bench=true, plot=true)
     end
   end
 
-  plot && for scenario in scenarios
-    global DATA_DIR
-    global FIG_DIR
-    datasets = filter(contains(scenario.name), readdir(DATA_DIR))
-    fig = plot_fitted(datasets)
-    save(joinpath(FIG_DIR, scenario.name*".pdf"), fig)
+  if plot
+    # Save with `pt_per_unit = 1` so the PDF is exactly width_cm wide
+    # and fonts are at true size.
+    fig = plot_consolidated(scenarios)
+    save(joinpath(FIG_DIR, "Equilateral-Uniform.pdf"), fig, pt_per_unit = 1)
   end
 end
 end # module
